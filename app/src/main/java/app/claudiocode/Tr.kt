@@ -1,4 +1,4 @@
-package com.vladiko.voicebridge
+package app.claudiocode
 
 import java.util.Locale
 

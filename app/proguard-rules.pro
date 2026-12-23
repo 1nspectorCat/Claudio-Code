@@ -4,7 +4,7 @@
 
 # Keep BuildConfig fields read via the Cfg object (paranoia; direct field reads survive R8,
 # but the cost of keeping one class is zero).
--keep class com.vladiko.voicebridge.BuildConfig { *; }
+-keep class app.claudiocode.BuildConfig { *; }
 
 # TTS engine binds by reflection to the listener in some OEM builds.
 -keep class * extends android.speech.tts.UtteranceProgressListener { *; }

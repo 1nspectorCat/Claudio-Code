@@ -1,4 +1,4 @@
-package com.vladiko.voicebridge
+package app.claudiocode
 
 import android.content.Context
 import org.json.JSONArray

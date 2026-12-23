@@ -19,19 +19,19 @@ val keystoreProps = Properties().apply {
 }
 
 android {
-    namespace = "com.vladiko.voicebridge"
+    namespace = "app.claudiocode"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.vladiko.voicebridge"
+        applicationId = "app.claudiocode"
         minSdk = 26
         // 35: Play requirement for new apps since 31.08.2025. NOTE: submissions after
         // 31.08.2026 will need 36 (Android 16) — that needs AGP 8.9+/Gradle 8.11+.
         targetSdk = 35
         // Single source of truth for the version: the app reads BuildConfig.VERSION_NAME.
         // Bump BOTH on every delivered build (Play requires a growing versionCode).
-        versionCode = 171
-        versionName = "1.71"
+        versionCode = 172
+        versionName = "1.72"
     }
 
     // Two builds from one codebase. "personal" is the owner's build: his relay baked in

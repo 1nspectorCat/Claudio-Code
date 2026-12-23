@@ -1,4 +1,4 @@
-package com.vladiko.voicebridge
+package app.claudiocode
 
 import okhttp3.OkHttpClient
 import okhttp3.Request
