@@ -130,7 +130,7 @@ const SEND_WAIT_PROBE = 25000;
 // стоп-слово ждёт решения, кусок из одной согласной буквы — шум, а не речь. Ревью: гласные и
 // короткие слова («а», «и», «но», «да», «не») — живое начало фразы, их не трогаем.
 const isJunk = (t) => /^[бвгджзйклмнпрстфхцчшщ]$/.test(t.toLowerCase().replace(/[^а-яёa-z]/g, ''));
-// v1.59: хвост после финала короче 4 слов — шум ветра («Мен», «Та.», «, блядь.»), а не продолжение речи
+// v1.59: хвост после финала короче 4 слов — шум ветра («Мен», «Та.»), а не продолжение речи
 // Any script counts as a word (auto language); scripts without spaces (Chinese, Japanese) are never "short".
 const isShortTail = (t) => !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u.test(t) &&
   t.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length < 4;

@@ -356,7 +356,7 @@ function handler(req, res) {
         if (req.headers['x-claudio-diagnostic'] !== '1') markOwnerAlive(); // real phone input only
         const subs = sessions.get(sid);
         let n = 0;
-        if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[ГОЛОС С ТЕЛЕФОНА] ${text}`); n++; }
+        if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[VOICE FROM PHONE] ${text}`); n++; }
         log(`say -> ${sid.slice(0, 8)}: ws ${n}, queued ${q.length}, ${text.slice(0, 60)}`);
         send(200, { ok: true, ws: n, queued: q.length, unread: !readerFresh(sid) });
       });
@@ -431,7 +431,7 @@ function handler(req, res) {
           if (req.headers['x-claudio-diagnostic'] !== '1' && !/^codextest[0-9a-f]{32}$/.test(body.utt || '')) markOwnerAlive(); // exclude synthetic dictation
           const subs = sessions.get(sid);
           let n = 0;
-          if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[ГОЛОС С ТЕЛЕФОНА] ${kept}`); n++; }
+          if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[VOICE FROM PHONE] ${kept}`); n++; }
           log(`uttdone -> ${sid.slice(0, 8)}: ws ${n}, queued ${queued}, ${text.slice(0, 60)}`);
         }
         // v0.36: honest event types. utt_lost = text existed but was NOT routed anywhere
@@ -543,7 +543,7 @@ function handler(req, res) {
         });
       }
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(q.map(m => `[ГОЛОС С ТЕЛЕФОНА] ${m.text.replace(/\s*\n\s*/g, ' / ')}`).join('\n'));
+      res.end(q.map(m => `[VOICE FROM PHONE] ${m.text.replace(/\s*\n\s*/g, ' / ')}`).join('\n'));
       if (q.length) log(`consume ${sid.slice(0, 8)}: drained ${q.length}`);
       return;
     }

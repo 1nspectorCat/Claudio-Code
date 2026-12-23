@@ -305,8 +305,10 @@ def main():
             if cand and cand.strip() and not cand.lstrip().startswith(("[SYSTEM", "<system")):
                 cand = cand.lstrip()
                 # a phone voice reply IS real user prose — keep the text, drop the tag
-                if cand.startswith("[ГОЛОС С ТЕЛЕФОНА]"):
-                    cand = cand[len("[ГОЛОС С ТЕЛЕФОНА]"):]
+                # (the Russian tag comes from relays installed before v1.73)
+                for tag in ("[VOICE FROM PHONE]", "[ГОЛОС С ТЕЛЕФОНА]"):
+                    if cand.startswith(tag):
+                        cand = cand[len(tag):]
                 ctx = " ".join(cand.split())[:160]
                 if ctx:
                     break
