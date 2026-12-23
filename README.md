@@ -2,8 +2,11 @@
 
 A hands-free walkie-talkie for [Claude Code](https://claude.com/claude-code): your Claude Code
 sessions speak their replies into your earphones, and you answer by voice from an Android
-phone — while walking, riding or cooking. Several sessions become channels you can switch
-between.
+phone — while walking, riding or cooking.
+
+**Multi-session by design.** It works the same with one session or with ten running at once:
+every session is a channel, replies queue up instead of talking over each other, your answer goes
+to the session you just heard, and one tap walks you through the sessions waiting for you.
 
 ```
 Claude Code (your computer)                 your server (any VPS)        phone
@@ -24,6 +27,8 @@ through machines you control.
   or your headset button. A voice command works only as a phrase of its own ("send", "send it",
   "send please", "send now"; "cancel"), so "I'll send it tomorrow" never sends by accident.
 - Several sessions = several channels: choose which ones you hear, and which one you answer.
+- Catch up one by one: the radio plays the latest reply of each active channel in turn and waits
+  for your answer before moving on; "reply to all" walks you through the sessions waiting for you.
 - System phrases are short and never talk over a reply; the reply pauses and resumes.
 
 ## Setup (about 15 minutes)

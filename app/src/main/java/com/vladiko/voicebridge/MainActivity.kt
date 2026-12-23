@@ -83,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hintText: TextView
     private lateinit var cancelBtn: TextView
     private lateinit var talkBtn: TextView
+    private lateinit var replyAllBtn: TextView
     private lateinit var dockPause: TextView
     // окно текста: набранное уходит тем же путём, что надиктованное (/say → очередь канала)
     private lateinit var textEdit: EditText
@@ -91,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     // в папку проекта (inbox/дата) и отдаёт путь агенту со следующим сообщением
     private var fileTargetSid = ""
     private var fileTargetName = ""
+    private var fileNote = ""
     private val pickFile = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> uris.forEach { sendFile(it) } }
@@ -135,6 +137,9 @@ class MainActivity : AppCompatActivity() {
     private var feedExpandAll = false            // v0.71: пузыри по 3 строки / все целиком
     private val feedExpanded = HashSet<String>() // точечные раскрытия тапом (XOR с общим)
     private val aliveMap = HashMap<String, Boolean>()
+    // seconds since the last laptop bridge poll, as reported by the relay (-1 = unknown)
+    @Volatile private var laptopAge = -1L
+    private fun laptopOffline() = laptopAge > 300
     private var sheetShowAll = false
     private var sheetEditMode = false                       // v1.09: правка списка галочками
     private val serverSids = LinkedHashMap<String, String>() // sid -> имя, всё что знает релей
@@ -311,6 +316,7 @@ class MainActivity : AppCompatActivity() {
         savedInstanceState?.let { state ->
             fileTargetSid = state.getString("fileTargetSid").orEmpty()
             fileTargetName = state.getString("fileTargetName").orEmpty()
+            fileNote = state.getString("fileNote").orEmpty()
             feedSid = state.getString("feedSid").orEmpty()
             viewSid = state.getString("viewSid").orEmpty()
             hubReq = state.getString("hubReq").orEmpty()
@@ -379,6 +385,7 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putString("fileTargetSid", fileTargetSid)
         outState.putString("fileTargetName", fileTargetName)
+        outState.putString("fileNote", fileNote)
         outState.putString("feedSid", feedSid)
         outState.putString("viewSid", viewSid)
         outState.putString("textDraft", textEdit.text.toString())
@@ -642,6 +649,16 @@ class MainActivity : AppCompatActivity() {
             contentDescription = tr("оборвать озвучку и диктовать", "cut off the voice and dictate")
             setOnClickListener { BridgeService.instance?.talkNow() }
         }
+        // v1.66: reply to everyone who waits, one by one; visible only when two or more wait
+        replyAllBtn = tv(tr("↩ ответить всем (0)", "↩ reply to all (0)"), 11f, cPlay).apply {
+            background = bordered(10)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            visibility = View.GONE
+            setOnClickListener {
+                val sv = BridgeService.instance?.takeIf { BridgeService.running } ?: return@setOnClickListener
+                if (sv.roundActive()) sv.roundSkip() else sv.startRound(waiting = true)
+            }
+        }
         // v0.71.1: подсказка и кнопки — ДВУМЯ рядами. Однострочный ряд «подсказка + отмена +
         // прервать» был шире экрана, и «прервать и говорить» уезжала за правый край (скрин юзера).
         val btnRow = LinearLayout(this).apply {
@@ -649,6 +666,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             addView(cancelBtn)
             addView(talkBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(10) })
+            addView(replyAllBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(10) })
         }
         val pttZone = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -825,25 +843,37 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private val fileLimit = 20L * 1024 * 1024   // столько принимает релей
+    private val fileLimit = 20L * 1024 * 1024   // столько принимает релей для хаба (/hubfile)
+    private val sessFileLimit = 50L * 1024 * 1024   // v1.64: обычная сессия (/file)
 
     private fun pickFileForChannel() {
         if (Cfg.token.isEmpty() || Cfg.url.isEmpty()) { onboardOverlay.visibility = View.VISIBLE; return }
         val sid = feedSid.ifEmpty { currentSid() }
-        if (!sid.startsWith("hub-") || isHubControl(sid)) {
-            showTextStatus(tr("файл можно отправить только в канал хаба: открой его в ленте", "a file can only go to a hub channel: open it in the feed"), cPlay)
+        // v1.64 (слово юзера 19.11: «картинки, аудио, видео — везде, не только в хаб»): обычная
+        // сессия получает файл через /file релея, канал хаба — прежним /hubfile
+        if (sid.isEmpty() || isHubControl(sid)) {
+            showTextStatus(tr("открой в ленте канал, которому отправить файл", "open the channel to send the file to in the feed"), cPlay)
             return
         }
         fileTargetSid = sid
         fileTargetName = feedName()
+        // v1.64: набранный текст едет подписью к первому файлу (как в обычном чате); хаб подпись не берёт
+        fileNote = if (sid.startsWith("hub-")) "" else textEdit.text.toString().trim()
         try { pickFile.launch(arrayOf("*/*")) }
         catch (_: Exception) { showTextStatus(tr("на телефоне нечем выбрать файл", "no app on the phone to pick a file"), cPlay) }
     }
+
+    // v1.64 (ревью): файлы шлём по одному и ПОТОКОМ — 50 МБ видео целиком в памяти, да ещё
+    // несколько параллельно, роняли бы приложение по памяти
+    private val fileSender = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     private fun sendFile(uri: Uri) {
         val sid = fileTargetSid
         val chName = fileTargetName
         if (sid.isEmpty()) return
+        val toHub = sid.startsWith("hub-")
+        val limit = if (toHub) fileLimit else sessFileLimit
+        val limitMb = limit / 1024 / 1024
         var name = "file"
         var size = -1L
         try {
@@ -856,53 +886,77 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (_: Exception) {}
-        if (size > fileLimit) {
-            showTextStatus(tr("«$name» больше 20 МБ — релей его не примет", "“$name” is over 20 MB — the relay won't accept it"), cPlay)
+        if (size > limit) {
+            showTextStatus(tr("«$name» больше $limitMb МБ — релей его не примет", "“$name” is over $limitMb MB — the relay won't accept it"), cPlay)
             return
         }
         showTextStatus(tr("отправляю «$name» в «$chName»…", "sending “$name” to “$chName”…"), cFaint)
-        Thread {
-            val bytes = try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(65536)
-                    while (out.size() <= fileLimit) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                    }
-                    out.toByteArray()
-                }
-            } catch (_: Exception) { null }
-            if (bytes == null) { main.post { showTextStatus(tr("не смог прочитать «$name»", "couldn't read “$name”"), cPlay) }; return@Thread }
-            if (bytes.size > fileLimit) {
-                main.post { showTextStatus(tr("«$name» больше 20 МБ — релей его не примет", "“$name” is over 20 MB — the relay won't accept it"), cPlay) }
-                return@Thread
-            }
+        val knownSize = size
+        fileSender.execute {
+            // подпись едет с первым УДАЧНО ушедшим файлом пачки
+            val note = if (toHub) "" else fileNote.take(2000)
             val nameb = android.util.Base64.encodeToString(name.toByteArray(Charsets.UTF_8),
                 android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
             var result = ""
+            var unread = false
+            var sentBytes = 0L
             try {
+                val body = object : okhttp3.RequestBody() {
+                    override fun contentType() = "application/octet-stream".toMediaType()
+                    override fun contentLength() = knownSize
+                    override fun writeTo(sink: okio.BufferedSink) {
+                        val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("unreadable")
+                        input.use {
+                            val buf = ByteArray(65536)
+                            while (true) {
+                                val n = it.read(buf)
+                                if (n < 0) break
+                                sentBytes += n
+                                if (sentBytes > limit) throw java.io.IOException("too big")
+                                sink.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+                // таймаут по размеру: на улице вверх бывает ~50 КБ/с
+                val secs = if (knownSize > 0) maxOf(180L, knownSize / 50_000L) else 900L
                 val client = Net.client(Cfg.pin).newBuilder()
-                    .callTimeout(180, java.util.concurrent.TimeUnit.SECONDS).build()
+                    .callTimeout(secs, java.util.concurrent.TimeUnit.SECONDS).build()
                 val req = Request.Builder()
-                    .url("${Cfg.url}/hubfile?token=${Cfg.token}&session=${Uri.encode(sid)}&nameb=$nameb")
-                    .post(bytes.toRequestBody("application/octet-stream".toMediaType()))
+                    .url(if (toHub) "${Cfg.url}/hubfile?token=${Cfg.token}&session=${Uri.encode(sid)}&nameb=$nameb"
+                         else "${Cfg.url}/file?token=${Cfg.token}&session=${Uri.encode(sid)}&nameb=$nameb" +
+                              (if (note.isEmpty()) "" else "&noteb=" + android.util.Base64.encodeToString(note.toByteArray(Charsets.UTF_8),
+                                  android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)))
+                    .post(body)
                     .build()
-                client.newCall(req).execute().use { r -> if (!r.isSuccessful) result = tr("релей ответил ${r.code}", "relay replied ${r.code}") }
+                client.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful) result = tr("релей ответил ${r.code}", "relay replied ${r.code}")
+                    else unread = try { JSONObject(r.body?.string() ?: "{}").optBoolean("unread") } catch (_: Exception) { false }
+                }
+            } catch (e: java.io.InterruptedIOException) {
+                // оборвалось по таймауту: релей мог уже принять файл — не врём ни «ушёл», ни «не ушёл»
+                result = tr("связь оборвалась на ${sentBytes / 1024} КБ — дошёл ли, неизвестно, посмотри ответ сессии", "connection dropped at ${sentBytes / 1024} KB — unknown whether it arrived")
             } catch (e: Exception) {
-                result = tr("нет связи", "offline")
+                result = if (sentBytes > limit) tr("больше $limitMb МБ — релей его не примет", "over $limitMb MB — the relay won't accept it")
+                         else if (e.message == "unreadable") tr("не смог прочитать файл", "couldn't read the file") else tr("нет связи", "offline")
             }
+            if (result.isEmpty() && note.isNotEmpty()) fileNote = ""
             main.post {
                 if (result.isEmpty()) {
-                    showTextStatus(tr("«$name» ушёл в «$chName»: хаб скажет «файл получил»", "“$name” sent to “$chName”: the hub will say “file received”"), cFaint)
-                    LogBus.add(tr("файл ушёл в «$chName»: $name, ${bytes.size / 1024} КБ", "file sent to “$chName”: $name, ${bytes.size / 1024} KB"))
+                    showTextStatus(when {
+                        toHub -> tr("«$name» ушёл в «$chName»: хаб скажет «файл получил»", "“$name” sent to “$chName”: the hub will say “file received”")
+                        unread -> tr("«$name» лежит у «$chName», но канал не слушает — сессия закрыта или её приёмник умер", "“$name” is waiting for “$chName”, but the channel is not listening")
+                        else -> tr("«$name» ушёл в «$chName»" + (if (note.isEmpty()) "" else " с подписью"), "“$name” sent to “$chName”" + (if (note.isEmpty()) "" else " with a caption"))
+                    }, if (unread) cPlay else cFaint)
+                    // подпись ушла вместе с файлом — убираем её из поля, если юзер её не менял
+                    if (note.isNotEmpty() && textEdit.text.toString().trim() == note) textEdit.setText("")
+                    LogBus.add(tr("файл ушёл в «$chName»: $name, ${sentBytes / 1024} КБ" + (if (unread) ", канал не слушает" else ""), "file sent to “$chName”: $name, ${sentBytes / 1024} KB"))
                 } else {
                     showTextStatus(tr("«$name» не ушёл: $result", "“$name” not sent: $result"), cPlay)
                     LogBus.add(tr("файл НЕ ушёл в «$chName»: $result", "file NOT sent to “$chName”: $result"))
                 }
             }
-        }.start()
+        }
     }
 
     private fun showTextStatus(msg: String, color: Int) {
@@ -1094,7 +1148,7 @@ class MainActivity : AppCompatActivity() {
             !running -> tr("долгий тап по кругу — вкл и выкл рации", "long tap on the circle — radio on and off")
             Cfg.token.isEmpty() -> tr("рация не настроена — открой ⚙", "radio not set up — open ⚙")
             !svc!!.isListening() && svc.boundaryReplySid().isNotEmpty() ->
-                tr("12с на ответ · дальше «", "12s to reply · next “") + svc.boundaryNextName() + tr("» · тап — ответить", "” · tap — reply")
+                tr("жду ответ · дальше «", "waiting for reply · next “") + svc.boundaryNextName() + tr("» · тап — ответить", "” · tap — reply")
             svc.isPaused() -> tr("тап по кругу — продолжить с того же места", "tap the circle — continue from the same spot")
             svc.isPlaying() -> tr("тап по кругу — пауза с этого места", "tap the circle — pause here")
             st.startsWith(tr("СЛУШАЮ", "LISTENING")) && Cfg.autoSend -> tr("замолчи или скажи «отправляй» — уйдёт само", "stop talking or say “send” — it goes by itself")
@@ -1107,6 +1161,14 @@ class MainActivity : AppCompatActivity() {
             if (running && (svc!!.isListening() || svc.hasPendingDictation())) View.VISIBLE else View.GONE
         talkBtn.visibility =
             if (running && (svc!!.isPlaying() || svc.isPaused())) View.VISIBLE else View.GONE
+        val waitN = if (running) svc!!.waitingSids().size else 0
+        if (running && svc!!.roundActive()) {
+            replyAllBtn.text = tr("дальше › ${svc.roundStatus()}", "next › ${svc.roundStatus()}")
+            replyAllBtn.visibility = View.VISIBLE
+        } else if (waitN >= 2) {
+            replyAllBtn.text = tr("↩ ответить всем ($waitN)", "↩ reply to all ($waitN)")
+            replyAllBtn.visibility = View.VISIBLE
+        } else replyAllBtn.visibility = View.GONE
 
         // плашка «есть ответы»
         val held = if (running) svc!!.heldCount() else 0
@@ -1663,6 +1725,7 @@ class MainActivity : AppCompatActivity() {
             val noHistory = HashSet<String>()
             try {
                 if (raw != null) {
+                    laptopAge = JSONObject(raw).optLong("laptopAge", -1L)
                     val arr = JSONObject(raw).optJSONArray("sessions")
                     if (arr != null) for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
@@ -1908,11 +1971,46 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener { sheetShowAll = true; rebuildSheet() }
             })
         }
+        // v1.51: стартовый круг — последнее сообщение каждого канала «в работе» по очереди
+        val svcR = BridgeService.instance?.takeIf { BridgeService.running }
+        if (svcR != null && (svcR.roundActive() || svcR.roundSids().isNotEmpty())) {
+            val inRound = svcR.roundActive()
+            sheetList.addView(tv(
+                if (inRound) tr("круг: ${svcR.roundStatus()} · пропустить ›", "round: ${svcR.roundStatus()} · skip ›")
+                else tr("▶ ввести в курс по очереди: ${svcR.roundNames()}", "▶ catch up one by one: ${svcR.roundNames()}"),
+                13f, cPlay
+            ).apply {
+                background = bordered(10)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                setOnClickListener {
+                    if (svcR.roundActive()) { svcR.roundSkip(); rebuildSheet() }
+                    else { svcR.startRound(); sheetOverlay.visibility = View.GONE }
+                }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
+        }
+        // v1.56/v1.68: команда любой живой сессии ноутбука — та включает Remote Control и рассылает
+        // «взведи мост» сессиям набора, у которых мост мёртв. Только личная сборка.
+        if (BuildConfig.FLAVOR == "personal") {
+            sheetList.addView(tv(tr("⟳ разбудить мосты", "⟳ wake bridges"), 13f, cDim).apply {
+                background = bordered(10)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                setOnClickListener { wakeBridges() }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+            if (laptopOffline()) {
+                val min = laptopAge / 60
+                sheetList.addView(tv(tr("ноутбук не на связи уже $min мин — сессии на нём не разбудить", "laptop offline for $min min — its sessions cannot be woken"), 11.5f, cDim).apply {
+                    setPadding(dp(4), dp(6), dp(4), 0)
+                })
+            }
+        }
         val allRow = tv(tr("слышать все каналы · сбросить выбор", "hear all channels · reset choice"), 12.5f, cDim).apply {
             setPadding(dp(4), dp(12), dp(4), dp(6))
             setOnClickListener {
                 exitSolo()
-                sheetOverlay.visibility = View.GONE
+                // v1.53 (слово юзера 25.10): шторка остаётся — сразу набрать новый набор
+                rebuildSheet()
                 refreshFeed(true)
             }
         }
@@ -1924,6 +2022,43 @@ class MainActivity : AppCompatActivity() {
             9.5f, cFaint
         ).apply {
             setPadding(dp(4), dp(4), dp(4), 0)
+        })
+    }
+
+    // Команда лежит в служебной очереди wake-bridges; её забирает любая живая сессия ноутбука (v1.68).
+    // ts — чтобы команда, пролежавшая без ведущей, не сработала внезапно потом.
+    private fun wakeBridges() {
+        if (Cfg.token.isEmpty() || Cfg.url.isEmpty()) { onboardOverlay.visibility = View.VISIBLE; return }
+        fun toast(s: String) = main.post { android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show() }
+        val call = try {
+            val client = Net.client(Cfg.pin).newBuilder().callTimeout(20, java.util.concurrent.TimeUnit.SECONDS).build()
+            // v1.68: the waker restores only the owner's channel set; empty = every dead channel
+            val picked = org.json.JSONArray(Cfg.pickedSids.split(",").map { it.trim() }.filter { it.isNotEmpty() })
+            val text = JSONObject().put("cmd", "wake").put("ts", System.currentTimeMillis()).put("picked", picked).toString()
+            val body = JSONObject().put("session_id", "wake-bridges").put("text", text).toString()
+                .toRequestBody("application/json; charset=utf-8".toMediaType())
+            client.newCall(Request.Builder().url("${Cfg.url}/say?token=${Cfg.token}").post(body).build())
+        } catch (e: Exception) {
+            toast(tr("кривой адрес или пин в настройках", "bad address or pin in settings")); return
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                toast(tr("не ушло: нет связи", "not sent: offline"))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val ok = response.isSuccessful
+                val respBody = try { response.body?.string() } catch (_: Exception) { null }
+                response.close()
+                val unread = try { JSONObject(respBody ?: "").optBoolean("unread") } catch (_: Exception) { false }
+                toast(when {
+                    !ok -> tr("релей ответил ${response.code}", "relay answered ${response.code}")
+                    laptopOffline() -> tr("ноутбук не на связи уже ${laptopAge / 60} мин — разбудить некого", "laptop offline for ${laptopAge / 60} min — nobody to wake")
+                    unread -> tr("на ноутбуке ни одна сессия не слушает — открой любую, она разбудит остальные", "no laptop session is listening — open any one, it will wake the rest")
+                    else -> tr("команда ушла — ответ придёт голосом", "sent — the answer comes by voice")
+                })
+                LogBus.add(tr("разбудить мосты: ${if (ok) "ушло" else "релей ${response.code}"}", "wake bridges: ${if (ok) "sent" else "relay ${response.code}"}"))
+            }
         })
     }
 

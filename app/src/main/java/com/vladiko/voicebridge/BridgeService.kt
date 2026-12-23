@@ -174,6 +174,13 @@ class BridgeService : Service() {
     // Теперь догон ждёт ЗДЕСЬ: очередь воспроизведения пуста, микрофон свободен, а накопленное
     // проигрывается по явной команде («слушать» / кнопка гарнитуры).
     private val heldQueue = ArrayDeque<JSONObject>()
+    // v1.62 (слово юзера 19.11: «пока все пять не прошли и я всем не ответил, уже отработанная
+    // сессия молчит»): живые ответы каналов, чей шаг круга ещё не настал или уже прошёл, ждут здесь
+    // до своего шага или до конца круга. Не в playQueue: непустая очередь держит микрофон.
+    private val roundHeld = ArrayDeque<JSONObject>()
+    // v1.71 (owner 21.12: "it repeats messages, at once or a round later"): the same part can wait in
+    // several queues (reconnect backlog, round, live). Audio paths that already sounded; main thread only.
+    private val playedAudio = LinkedHashSet<String>()
     private val fileQueue = ArrayDeque<File>()         // local replay files
     private var player: MediaPlayer? = null
     @Volatile private var playing = false    // v0.36: читается из recorder-потока — volatile
@@ -220,6 +227,9 @@ class BridgeService : Service() {
     private var resumeRequested = false
     private var draftStartTs = 0L                 // v1.43: подъём, на котором начат текущий черновик
     @Volatile private var lastPlaybackTs = 0L     // v0.8: последняя озвучка
+    // v1.68 (owner's log 06.12 11:47-11:51): the round's idle timer counted from lastPlaybackTs,
+    // the START of the last part; a long part ate the 60s and the round moved on the moment it ended.
+    @Volatile private var lastPlaybackEndTs = 0L
     // v0.35: диктовка через серверный Whisper — свой рекордер вместо SpeechRecognizer
     @Volatile private var recThread: Thread? = null
     @Volatile private var uttId = ""
@@ -237,6 +247,9 @@ class BridgeService : Service() {
     @Volatile private var whArmedMs = 0L
     @Volatile private var wFloor = 0f
     @Volatile private var finalizeReq = false
+    // v1.58: сервер отложил «отправляй» в хвосте обрезанного куска и ждёт следующий — utt, чей
+    // текущий кусок рекордер закрывает сразу (лог 28.10: на ветру без пауз решение ждало до 25с)
+    @Volatile private var cutNowUtt = ""
     @Volatile private var cancelReq = false
     @Volatile private var rotateReq = false
     @Volatile private var lastPartial = ""     // v0.30: последняя догадка распознавателя (страховка)
@@ -616,7 +629,10 @@ class BridgeService : Service() {
         // v0.94: фразы, появившиеся в v0.73-0.93, тоже должны звучать ГРОМКО с первого раза
         tr("есть ответы — нажми слушать", "replies waiting — press listen"), tr("отбой", "discarded"), tr("отбой, стёрто", "discarded, erased"), tr("надень наушники", "put on your headphones"),
         tr("не могу играть", "can't play"), tr("отправляю начатое, потом переключусь", "sending what you started, then switching"), tr("сначала отправь начатое", "send what you started first"),
-        tr("слушаю все каналы", "listening to all channels")
+        tr("слушаю все каналы", "listening to all channels"),
+        // v1.61: «убери канал»
+        tr("не знаю, какой канал убрать", "no channel to remove"), tr("это единственный канал, выбери другой на экране", "this is the only channel, pick another on the screen"),
+        tr("канал уже вне набора", "channel is already out of the set"), tr("не смог убрать канал", "could not remove the channel")
     )
 
     private fun prewarmCues() {
@@ -959,19 +975,23 @@ class BridgeService : Service() {
                     val done = f2 != null && f2.exists() && f2.length() > 200 &&
                         System.currentTimeMillis() - f2.lastModified() > 800
                     if (done) playCueFile(f2!!)
-                    else try {
-                        tts?.setSpeechRate(0.95f)
-                        val b = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) }
-                        tts?.speak(text, TextToSpeech.QUEUE_ADD, b, "cue")
-                    } catch (_: Exception) {}
+                    else {
+                        val id = "cue_" + liveCueSeq.incrementAndGet()   // the answer hold starts in onStart
+                        try {
+                            tts?.setSpeechRate(0.95f)
+                            val b = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) }
+                            tts?.speak(text, TextToSpeech.QUEUE_ADD, b, id)
+                        } catch (_: Exception) {}
+                    }
                 }
             }, if (cueFiles[text]?.exists() == true) 2200 else 5000)
             return
         }
+        val id = "cue_" + liveCueSeq.incrementAndGet()   // the answer hold starts in onStart
         try {
             tts?.setSpeechRate(0.95f)
             val b = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) }
-            tts?.speak(text, TextToSpeech.QUEUE_ADD, b, "cue")
+            tts?.speak(text, TextToSpeech.QUEUE_ADD, b, id)
         } catch (_: Exception) {}
     }
 
@@ -1130,6 +1150,23 @@ class BridgeService : Service() {
         if (cuePlayer == null && !paused) cueQueue.poll()?.let { playCueFile(it) }
     }
 
+    // Release cue hold after a live TTS utterance finishes or fails
+    private fun liveCueEnded(id: String) {
+        // an id already expired by liveCueActive() must still release once nothing else speaks
+        main.post { if (liveCues.remove(id) != null || !liveCueActive()) releaseAfterLiveCue() }
+    }
+
+    // A file cue about to start keeps the hold; otherwise the answer would blip between the two cues.
+    private fun releaseAfterLiveCue(tries: Int = 0) {
+        if (!alive || !cueHold || cuePlayer != null) return
+        val filePending = cuePlayWhenReady.isNotEmpty() || System.currentTimeMillis() < cuePendingUntil
+        if (filePending && tries < 8) {   // 2s: a longer wait is silence on the street; the answer may resume between cues
+            main.postDelayed({ releaseAfterLiveCue(tries + 1) }, 250)
+            return
+        }
+        unduckPlayer()
+    }
+
     // Вернуть громкость ответа после реплики. В паузе НЕ трогаем: там ноль — это и есть пауза
     // (пауза сделана заглушением намеренно, остановленный плеер рвёт поток и убивает кнопку).
     private fun unduckPlayer() {
@@ -1137,7 +1174,7 @@ class BridgeService : Service() {
             if (!paused) try { player?.setVolume(1f, 1f) } catch (_: Exception) {}
             return
         }
-        if (cueQueue.isNotEmpty()) return   // следующая реплика продолжит держать ответ
+        if (cueQueue.isNotEmpty() || liveCueActive()) return   // следующая реплика продолжит держать ответ
         releaseCueHold()
     }
 
@@ -1724,7 +1761,7 @@ class BridgeService : Service() {
         // v1.15 (ревью): реплики, отложенные паузой, выйдут сейчас — ответ встаёт на удержание
         // С ТОЧКИ ПАУЗЫ до их конца. Иначе он заиграл бы вместе с фразой, а удержание взяло бы
         // позицию, до которой плеер успел уйти в тишине.
-        if (currentFile != null && (cuePlayer != null || cueQueue.isNotEmpty()) && !cueHold) {
+        if (currentFile != null && (cuePlayer != null || cueQueue.isNotEmpty() || liveCueActive()) && !cueHold) {
             cueHoldAtMs = pausedAtMs
             cueHold = true
             cueHoldSince = System.currentTimeMillis()
@@ -1771,6 +1808,12 @@ class BridgeService : Service() {
         currentSid = null
         playQueue.clear()
         fileQueue.clear()
+        roundHeld.clear()
+        // v1.51: шаг круга выброшен, не прозвучав, — ответа на него не будет
+        if (roundSid != null && roundStepTs == 0L) {
+            roundSid = null; roundQueue.clear(); roundTotal = 0
+            LogBus.add(tr("круг прерван остановкой", "round interrupted by stop"))
+        }
         boundarySid = null          // очередь выброшена — зазору нечего сторожить
         boundaryHoldUntil = 0L
         if (batch.isNotEmpty()) { lastBatch = batch.toList(); batch = mutableListOf() }
@@ -2061,7 +2104,7 @@ class BridgeService : Service() {
     private fun raiseMicFor(sid: String) {
         if (Cfg.voiceOff) toggleVoiceOff(announce = false)   // v1.28
         dictHold = false
-        if (boundarySid != null) boundaryHoldUntil = System.currentTimeMillis() + 12000
+        if (boundarySid != null) boundaryHoldUntil = Long.MAX_VALUE   // v1.59: gap waits for the user
         if (playing || paused) stopPlayback(thenListen = true)
         else if (!listening) startListening()
         else { cue(listenCuePhrase()); buzz(90) }
@@ -2116,6 +2159,16 @@ class BridgeService : Service() {
     // Добавить/убрать канал из рабочего набора. Возвращает: канал теперь в наборе?
     fun togglePicked(sid: String): Boolean {
         if (sid.isEmpty()) return false
+        // v1.61: a channel removed by «убери канал» comes back with the same «в работу» button,
+        // without turning the whole radio into a one-channel set
+        if (Cfg.pickedSids.isEmpty() && SessionBook.isMuted(sid)) {
+            SessionBook.setMuted(this, sid, false)
+            LogBus.add(tr("«${nameOf(sid)}» снова в работе", "“${nameOf(sid)}” is active again"))
+            cue(tr("вернул ", "brought back ") + spoken(nameOf(sid)))
+            updateNotification()
+            kickPlayback()
+            return true
+        }
         val set = picked().toMutableSet()
         val nowIn: Boolean
         if (set.contains(sid)) { set.remove(sid); nowIn = false } else { set.add(sid); nowIn = true }
@@ -2144,7 +2197,7 @@ class BridgeService : Service() {
         val n = picked().size
         LogBus.add(if (n == 0) tr("работаю со всеми каналами", "working with all channels") else tr("работаю с $n: ${pickedNames()}", "working with $n: ${pickedNames()}"))
         cue(if (n == 0) tr("слушаю все каналы", "listening to all channels") else if (nowIn) tr("добавил ", "added ") + spoken(nameOf(sid)) else tr("убрал ", "removed ") + spoken(nameOf(sid)))
-        if (n > 0) { dropForeign(playQueue); dropForeign(heldQueue) }
+        if (n > 0) { dropForeign(playQueue); dropForeign(heldQueue); dropForeign(roundHeld) }
         updateNotification()
         return nowIn
     }
@@ -2206,7 +2259,7 @@ class BridgeService : Service() {
         Cfg.save(this)
         // Всё, что уже успело прилететь от других сессий, слушать он не хочет — иначе после
         // включения режима в ухо доиграет ровно тот хор, из-за которого режим и включали.
-        val dropped = dropForeign(playQueue) + dropForeign(heldQueue)
+        val dropped = dropForeign(playQueue) + dropForeign(heldQueue) + dropForeign(roundHeld)
         if (playing && lastSession != null && lastSession != sid) stopPlayback(false)
         ensureTargetCues()
         LogBus.add(tr("слушаю только «${soloName()}»", "listening only to “${soloName()}”") + (if (dropped > 0) tr(", выбросил чужих частей: $dropped", ", dropped parts from others: $dropped") else ""))
@@ -2234,7 +2287,7 @@ class BridgeService : Service() {
         if (Cfg.pickedSids.isEmpty() || sid.isEmpty() || picked().contains(sid)) return
         if (picked().size > 1) return
         savePicked(setOf(sid))
-        val dropped = dropForeign(playQueue) + dropForeign(heldQueue)
+        val dropped = dropForeign(playQueue) + dropForeign(heldQueue) + dropForeign(roundHeld)
         if (playing && lastSession != null && lastSession != sid) stopPlayback(false)
         LogBus.add(tr("рубка: слушаю теперь только «${soloName()}»", "switchboard: now listening only to “${soloName()}”") +
             (if (dropped > 0) tr(", выброшено чужих частей: $dropped", ", parts from others dropped: $dropped") else ""))
@@ -2254,7 +2307,8 @@ class BridgeService : Service() {
         val u = uttId
         // сервер уже закрыл utt (rotateReq ждёт рекордера): следующее сообщение — новое, фиксация не его
         if (u.isNotEmpty() && u == dictSidUtt && dictSid.isNotEmpty() && !rotateReq) return dictSid
-        return Cfg.replyTarget.ifEmpty { lastSession ?: "" }
+        // v1.61: a channel removed by «убери канал» is never the fallback addressee
+        return Cfg.replyTarget.ifEmpty { lastSession?.takeIf { !SessionBook.isMuted(it) } ?: "" }
     }
 
     fun replyTargetName(): String {
@@ -2313,17 +2367,20 @@ class BridgeService : Service() {
     private var chosenFail = 0
     private var chosenText = ""
 
+    // v1.51: round = true — шаг круга: встаёт В ГОЛОВУ очереди, а не вместо неё (живые ответы
+    // других каналов не выбрасываются, они сыграют после).
     fun playFrom(sid: String, proj: String, items: List<Pair<String, Long>>,
-                 text: String = "", keepTarget: Boolean = true) {
+                 text: String = "", keepTarget: Boolean = true, round: Boolean = false) {
         if (items.isEmpty()) return
-        stopPlayback()
+        if (!round) stopPlayback()
         val sel = ++chosenSel
         chosenTotal = items.size; chosenOk = 0; chosenFail = 0; chosenText = text
-        for ((ap, ts) in items) {
-            playQueue.addLast(JSONObject().put("type", "voice").put("audio", ap)
+        val evs = items.map { (ap, ts) ->
+            JSONObject().put("type", "voice").put("audio", ap)
                 .put("session", sid).put("proj", proj).put("ts", ts)
-                .put("sel", sel).put("keepTarget", keepTarget))
+                .put("sel", sel).put("keepTarget", keepTarget).put("round", round)
         }
+        if (round) for (e in evs.asReversed()) playQueue.addFirst(e) else for (e in evs) playQueue.addLast(e)
         LogBus.add(tr("играю выбранное из «$proj»: ${items.size} ч.", "playing the selection from “$proj”: ${items.size} parts"))
         kickPlayback()
     }
@@ -2360,6 +2417,8 @@ class BridgeService : Service() {
             (if (t.isNotEmpty()) tr(" — читаю текст", " — reading the text") else ""))
         val gone = tr("звук этого сообщения уже удалён", "this message's audio is gone")
         say(if (t.isNotEmpty()) gone + tr(", читаю текст. ", ", reading the text. ") + t.take(400) else gone)
+        // v1.51: шаг круга без звука — ответа на него не будет, круг идёт дальше
+        if (o.optBoolean("round")) { val cur = roundSid; main.postDelayed({ if (alive && roundSid == cur) roundNext() }, 4000L + t.take(400).length * 70L) }
         return true
     }
 
@@ -2501,6 +2560,9 @@ class BridgeService : Service() {
         pendingUttAck = utt
         uttAckTimer?.let { main.removeCallbacks(it) }
         val t = Runnable {
+            // v1.50 (field 21.10): a fired timer left uttAckTimer non-null forever, and the
+            // channel-boundary gap (uttAckTimer == null) never opened again — answers played back-to-back
+            uttAckTimer = null
             if (alive && pendingUttAck == utt) {
                 pendingUttAck = ""
                 LogBus.add(tr("сервер не подтвердил распознавание за 25с — сообщение могло застрять", "server did not confirm recognition within 25s — the message may be stuck"))
@@ -2604,6 +2666,7 @@ class BridgeService : Service() {
                     val ap = ev.optString("audio")
                     if (ap.isNotEmpty() && playQueue.any { it.optString("audio") == ap }) continue
                     if (ap.isNotEmpty() && heldQueue.any { it.optString("audio") == ap }) continue
+                    if (ap.isNotEmpty() && (ap in playedAudio || roundHeld.any { it.optString("audio") == ap })) continue
                     heldQueue.addLast(ev)   // v0.49: ждёт команды, микрофон не блокирует
                     added++
                 }
@@ -2642,6 +2705,8 @@ class BridgeService : Service() {
                 // Ответом считаем только диктовку, начатую после того, как зазвучало текущее сообщение.
                 val began = if (tail) 0L else if (dict > 0) dict else (o.optString("utt").toLongOrNull(36) ?: 0L)
                 if (began >= speakerStartTs) answeredCurrent = true
+                if (!part && !tail) roundAnswered(o.optString("session"), began)   // v1.51
+                if (!tail) clearWaiting(o.optString("session"), began)   // v1.66
                 // v0.85: ручной выбор был НА ОДНО сообщение — оно ушло. v1.16-fix: только если
                 // ушло В ВЫБРАННЫЙ канал и закрыто ПОСЛЕ выбора: запоздалое подтверждение
                 // прошлого сообщения не должно стирать выбор, сделанный уже после него.
@@ -2712,7 +2777,7 @@ class BridgeService : Service() {
                         "silence" -> tr("смысловая тишина", "semantic silence")
                         else -> why
                     })
-                    if (listening && !o.optBoolean("unread")) sleepAfterSend() else rotateReq = true
+                    if (listening && !o.optBoolean("unread")) sleepAfterSend() else { rotateReq = true; releaseBoundary() }
                 }
                 // v0.52: реплика ПОСЛЕ решения о сне — одной фразой и куда ушло, и уснул ли микрофон.
                 // v0.53: если ответ уже ждёт в очереди, длинная форма не нужна и вредна — микрофон
@@ -2901,6 +2966,9 @@ class BridgeService : Service() {
                     // v0.93 (слово юзера: «сказал отбой — черновик стереть, микрофон
                     // выключить, ничего не отправлять»). Работает и посреди диктовки.
                     "sleep" -> {
+                        // v1.60 (user's word 31.10): in the channel gap "отбой" means "skip this
+                        // session" — the next one plays and the mic may wake for it as usual
+                        val skipping = gapOpen()
                         val hadDraft = draft.isNotEmpty() || uttSpeechMs > 0
                         draft.setLength(0)
                         pendingSend = false
@@ -2909,8 +2977,75 @@ class BridgeService : Service() {
                         LogBus.add(if (hadDraft) tr("отбой: черновик стёрт, микрофон спит", "cancel: draft erased, microphone asleep") else tr("отбой: микрофон спит", "cancel: microphone asleep"))
                         cue(if (hadDraft) tr("отбой, стёрто", "discarded, erased") else tr("отбой", "discarded"))
                         buzz(220)
-                        noAutoWakeUntil = System.currentTimeMillis() + 600000   // 10 минут тишины
+                        if (skipping) LogBus.add(tr("отбой в зазоре — пропускаю: следующая сессия, микрофон проснётся как обычно", "cancel in the gap — skipping: next session plays, mic wakes as usual"))
+                        noAutoWakeUntil = if (skipping) 0L else System.currentTimeMillis() + 600000   // 10 минут тишины
+                        // v1.67 (owner 25.11: «отбой → „ответь X, дальше Y“ again, endlessly»): releaseBoundary
+                        // clears boundarySid, and with answeredCurrent still false playNext reopened the same gap
+                        // for X. A skipped session counts as handled, so Y plays without a second invitation.
+                        if (skipping) { answeredCurrent = true; lastSession?.let { waitingSince.remove(it) } }
                         main.postDelayed({ if (alive) sleepAfterSend() }, 300)
+                        roundIdle()   // v1.52: «отбой» в круге = «дальше» (само слово уже речь, черновик не различить)
+                    }
+                    // v1.61 (owner's word 18.11): «убери канал» takes the addressee out of the working
+                    // set until he returns it on the screen. «отбой» skips once and the channel comes
+                    // back with its next reply; this one does not.
+                    "drop" -> {
+                        // the channel the gap asks to answer, else whoever the next words would go to
+                        val sid = boundaryReplySid().ifEmpty { replyTargetSid() }
+                        draft.setLength(0)
+                        pendingSend = false
+                        cancelAutoSend()
+                        if (Cfg.whisper && recThread != null) cancelReq = true
+                        val name = if (sid.isEmpty()) "" else nameOf(sid)
+                        val set = picked()
+                        when {
+                            sid.isEmpty() -> {
+                                LogBus.add(tr("«убери канал»: не знаю, какой канал убрать", "“remove channel”: no channel to remove"))
+                                cue(tr("не знаю, какой канал убрать", "no channel to remove"))
+                            }
+                            set.isNotEmpty() && set == setOf(sid) -> {
+                                // an empty set means "everyone" — removing the only channel would unmute all
+                                LogBus.add(tr("«убери канал»: «$name» единственный в наборе — не убираю", "“remove channel”: “$name” is the only one in the set — not removed"))
+                                cue(tr("это единственный канал, выбери другой на экране", "this is the only channel, pick another on the screen"))
+                            }
+                            set.contains(sid) -> togglePicked(sid)   // removes, moves the addressee, says «убрал X»
+                            set.isNotEmpty() -> cue(tr("канал уже вне набора", "channel is already out of the set"))
+                            SessionBook.all().none { it.sid == sid } -> {
+                                LogBus.add(tr("«убери канал»: «$name» нет в книге сессий — не убран", "“remove channel”: “$name” is not in the session book — not removed"))
+                                cue(tr("не смог убрать канал", "could not remove the channel"))
+                            }
+                            else -> {
+                                SessionBook.setMuted(this, sid, true)
+                                LogBus.add(tr("«$name» убран: молчит, пока не вернёшь на экране («в работу»)", "“$name” removed: silent until you bring it back on the screen (“make active”)"))
+                                cue(tr("убрал ", "removed ") + spoken(name))
+                            }
+                        }
+                        if (sid.isNotEmpty() && !audible(sid)) {
+                            // the next words must not follow lastSession into the removed channel:
+                            // the waiting channel of the gap, else any other one still heard
+                            if (Cfg.replyTarget.isEmpty() || Cfg.replyTarget == sid) {
+                                val next = boundarySid?.takeIf { it != sid && audible(it) }
+                                    ?: picked().firstOrNull { it != sid }
+                                    ?: SessionBook.all().firstOrNull { it.sid != sid && audible(it.sid) }?.sid ?: ""
+                                Cfg.replyTarget = next
+                                manualPinTs = 0L
+                                Cfg.save(this)
+                                lastAnnouncedTarget = null
+                                ensureTargetCues()
+                            }
+                            // parts already queued would still play: the arrival filter only sees new ones
+                            val gapWasOpen = gapOpen()
+                            playQueue.removeAll { it.optString("session") == sid }
+                            heldQueue.removeAll { it.optString("session") == sid }
+                            roundHeld.removeAll { it.optString("session") == sid }
+                            if (boundarySid == sid) { boundarySid = null; boundaryHoldUntil = 0L }
+                            else if (gapWasOpen) { boundaryHoldUntil = 0L; answeredCurrent = true }   // the gap was for the removed one: next plays now (v1.67: no reopened gap)
+                            waitingSince.remove(sid)
+                        }
+                        buzz(220)
+                        noAutoWakeUntil = 0L
+                        main.postDelayed({ if (alive) sleepAfterSend() }, 300)
+                        roundIdle()
                     }
                     "unpin" -> {
                         // v0.62: «открепи» снимает И режим solo. Иначе из него не выйти голосом
@@ -2934,6 +3069,13 @@ class BridgeService : Service() {
             // v0.60: сервер набрал 12с звука без распознанных слов и собирается отправить
             // по «смысловой тишине». Предупредительный бип — тот же контракт, что у телефонного
             // отсчёта: юзер слышит сигнал ДО отправки и может продолжить мысль.
+            "utt_cut" -> {
+                val u = o.optString("utt")
+                if (u.isNotEmpty() && u == uttId) {
+                    cutNowUtt = u
+                    LogBus.add(tr("сервер услышал «отправляй» — проверяю, договорил ли", "server heard “send” — checking whether you are done"))
+                }
+            }
             "utt_warn" -> {
                 beepBoth(ToneGenerator.TONE_PROP_BEEP, 90)
                 buzz(140)
@@ -2972,6 +3114,15 @@ class BridgeService : Service() {
                     )
                     return
                 }
+                // v1.62: идёт круг, а это не канал текущего шага — ждёт своего шага или конца круга.
+                // Части сообщения, уже начатого в очереди, не разрываем.
+                // Хвост (part > 1) сообщения, чья голова уже сыграла или играет, тоже не держим (ревью).
+                val tailOfPlayed = o.optInt("part", 1) > 1 && roundHeld.none { it.optString("session") == sid }
+                if (roundSid != null && sid != roundSid && !tailOfPlayed && playQueue.none { it.optString("session") == sid }) {
+                    roundHeld.addLast(o)
+                    LogBus.add(tr("круг: «${o.optString("proj")}» подождёт своей очереди", "round: “${o.optString("proj")}” waits for its turn"))
+                    return
+                }
                 playQueue.addLast(o)
                 LogBus.add(tr("голос из «${o.optString("proj")}» (${o.optInt("part")}/${o.optInt("parts")})", "voice from “${o.optString("proj")}” (${o.optInt("part")}/${o.optInt("parts")})"))
                 kickPlayback()
@@ -3005,10 +3156,18 @@ class BridgeService : Service() {
     @Volatile private var cueHold = false
     @Volatile private var cueHoldAtMs = 0
     @Volatile private var cueHoldSince = 0L
+    private val liveCues = java.util.concurrent.ConcurrentHashMap<String, Long>()  // live cue utterance id -> start ms
+    private val liveCueSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    // A started id lost without any callback expires with the 12s hold guard.
+    private fun liveCueActive(): Boolean { val now = System.currentTimeMillis(); liveCues.values.removeIf { now - it >= 12000 }; return liveCues.isNotEmpty() }
     @Volatile private var cuePendingUntil = 0L // реплика ждёт устаканивания SCO — она ещё впереди
     @Volatile private var scoStoppedAt = 0L    // v0.97: когда канал гарнитуры начали гасить
     @Volatile private var cueWaitFrom = 0L     // с какого момента реплика ждёт конца записи
     private var boundarySuppress = false   // v0.75: явное «слушать» — этот заход без зазора
+    // v1.57 (журнал 27.10 18:19: шаг круга встал встык за живым ответом another session — ответить тому
+    // было некогда). Круг пропускает зазор между своими шагами и после тишины (currentSid == null:
+    // иначе первый шаг звал бы «ответь» давно молчавшему каналу), но не встык за живым ответом.
+    private var lastPlayedRound = false
     // v0.81 (боевое: «говорит „ответь такому-то“, хотя я ему уже ответил»): зазор нужен
     // ТОЛЬКО пока ответа от юзера не было. Раньше эту роль играл micAsleep, но он гаснет
     // при первом же пробуждении микрофона — и приглашение звучало снова, впустую.
@@ -3154,7 +3313,14 @@ class BridgeService : Service() {
         // из двух ответов. Хуже: `lastSession` переставлялся на каждой части, поэтому твой ответ
         // уходил в ту сессию, чей кусок случайно сыграл последним. Теперь пока сообщение сессии
         // не доиграно, её части имеют приоритет; вторая сессия ждёт своей очереди целиком.
-        val o = (if (currentSid != null) playQueue.firstOrNull { it.optString("session") == currentSid } else null)
+        // Вне круга — кто первый прислал (слово юзера 19.11: молчащая сессия может молчать часами,
+        // ждать её нельзя). Шаг круга и выбранное с экрана (sel/pick) — первыми.
+        // Части текущего канала первыми — только пока его сообщение не доиграно: новое сообщение
+        // того же канала встаёт в общую очередь (ревью v1.62).
+        dropPlayedCopies()
+        val curOpen = currentSid != null && lastPartNum < lastPartsTotal
+        val o = (if (curOpen) playQueue.firstOrNull { it.optString("session") == currentSid } else null)
+            ?: playQueue.firstOrNull { it.optBoolean("round") || it.has("sel") || it.optBoolean("pick") }
             ?: playQueue.peekFirst()
         // v1.46 (слово юзера: «два ответа разных сессий играют встык»). Ожидание хвоста (v0.42)
         // жило только на ПУСТОЙ очереди: стоило другой сессии прислать ответ, пока часть 2 из 3
@@ -3252,12 +3418,12 @@ class BridgeService : Service() {
         // сообщение доиграно. Условие !micAsleep снято: юзер ответил ОДНОМУ каналу, это не
         // причина лишать его ответа второму.
         val nextSid = o.optString("session")
-        val moreOfCurrent = currentSid != null && playQueue.any { it.optString("session") == currentSid }
+        val moreOfCurrent = curOpen && playQueue.any { it.optString("session") == currentSid }   // v1.62: новое сообщение того же канала — не «ещё часть»
         val msgDone = lastPartsTotal <= lastPartNum
         val keepTgt = o.optBoolean("keepTarget", false)
         if (boundarySuppress) {
             boundarySuppress = false
-        } else if (!keepTgt && !dictHold && !moreOfCurrent && msgDone && !answeredCurrent &&
+        } else if (!keepTgt && !(o.optBoolean("round") && (lastPlayedRound || currentSid == null)) && !dictHold && !moreOfCurrent && msgDone && !answeredCurrent &&
             // v0.90.1 (боевое: «ответил, отправил — а он говорит „ответь мета судья“,
             // потом „отправлено“, потом „слушаю…“ — всё в кашу»): сервер подтверждает
             // отправку 2-3 секунды, и в это окно зазор считал, что ответа ещё не было.
@@ -3267,7 +3433,10 @@ class BridgeService : Service() {
             val now = System.currentTimeMillis()
             if (boundarySid != nextSid) {
                 boundarySid = nextSid
-                boundaryHoldUntil = now + BOUNDARY_ANSWER_MS
+                // v1.59 (слово юзера 31.10: «сессия X говорит, потом сразу Y, и так бесконечно»):
+                // зазор больше не истекает сам. Следующий канал включают только ответ (sleepAfterSend),
+                // правая кнопка («дальше», skipWait), экранное «слушать» или сброс очереди.
+                boundaryHoldUntil = Long.MAX_VALUE
                 // предыдущее сообщение закрыто: иначе его части держали бы приоритет и
                 // состояние тянулось бы в следующий канал
                 if (batch.isNotEmpty()) { lastBatch = batch.toList(); batch = mutableListOf() }
@@ -3296,7 +3465,7 @@ class BridgeService : Service() {
                 // ответ уйдёт в выбранный, и звать «ответь договорившему» было бы враньём
                 val prev = if (Cfg.replyTarget.isNotEmpty() && Cfg.replyTarget != spoke && manualPinHolds())
                     replyTargetName() else lastSpokenName()
-                LogBus.add(tr("граница каналов: ${BOUNDARY_ANSWER_MS / 1000}с на ответ «$prev» — дальше «$who» (заговоришь — подожду)", "channel boundary: ${BOUNDARY_ANSWER_MS / 1000}s to answer “$prev” — then “$who” (speak and I will wait)"))
+                LogBus.add(tr("граница каналов: жду ответ «$prev» — «$who» после отправки или правой кнопки", "channel boundary: waiting for a reply to “$prev” — “$who” after sending or the right button"))
                 // v0.81 (боевое: «говорит „ответил войсбридж“, хотя никто не отвечал»):
                 // «ответил X» читалось как «X прислал ответ». Фраза теперь — приглашение.
                 say(tr("ответь ", "reply to ") + spoken(prev) + tr(", дальше ", ", next, ") + spoken(who))
@@ -3325,17 +3494,21 @@ class BridgeService : Service() {
         }
         // v1.46: встык без зазора — в журнал, почему (для следующего полевого разбора)
         if (!keepTgt && lastSession != null && nextSid.isNotEmpty() && nextSid != lastSession && boundarySid != nextSid)
-            LogBus.add(tr("встык без зазора → «${o.optString("proj")}»: dictHold=$dictHold answered=$answeredCurrent ack=${uttAckTimer != null} fin=$finalizeReq parts=$lastPartNum/$lastPartsTotal", "back-to-back, no gap → '${o.optString("proj")}': dictHold=$dictHold answered=$answeredCurrent ack=${uttAckTimer != null} fin=$finalizeReq parts=$lastPartNum/$lastPartsTotal"))
+            LogBus.add(tr("встык без зазора → «${o.optString("proj")}»: dictHold=$dictHold answered=$answeredCurrent ack=${uttAckTimer != null} fin=$finalizeReq parts=$lastPartNum/$lastPartsTotal round=${o.optBoolean("round")}", "back-to-back, no gap → '${o.optString("proj")}': dictHold=$dictHold answered=$answeredCurrent ack=${uttAckTimer != null} fin=$finalizeReq parts=$lastPartNum/$lastPartsTotal round=${o.optBoolean("round")}"))
         boundarySid = null
+        lastPlayedRound = o.optBoolean("round")
         playQueue.remove(o)
         playing = true
         stopListening() // half-duplex: never transcribe our own playback
+        // v1.51: шаг круга зазвучал — отсюда отсчёт «ответил ли юзер этому шагу»
+        if (o.optBoolean("round") && o.optString("session") == roundSid && roundStepTs == 0L) { roundStepTs = System.currentTimeMillis(); roundMicLowered = false }
         if (!keepTgt) {
             answeredCurrent = false   // играет новое сообщение — ответа на него ещё не было
             // новое сообщение (не очередная часть того же) — заговорил новый «последний говоривший»
             if (o.optString("session") != lastSession || o.optInt("part", 1) <= 1)
                 speakerStartTs = System.currentTimeMillis()
             lastSession = o.optString("session")
+            markWaiting(lastSession ?: "")   // v1.66
         } else {
             // v1.46 (слово юзера: «включил сообщение на экране X — значит отвечаю X, и после ухода
             // с экрана тоже»). v1.43 держала переслушанное в стороне от адресата — это и увозило
@@ -3441,11 +3614,26 @@ class BridgeService : Service() {
                 if (!alive) return@post
                 if (gen != playGen) return@post   // за время докачки нажали «стоп» — часть не играем
                 chosenPartDone(o, true)
+                markPlayed(o.optString("audio"))
                 batch.add(file)
                 pruneCache()
                 if (announce) speakThenPlay(proj, file, gen) else playFile(file, gen = gen)
             }
         }.start()
+    }
+
+    private fun markPlayed(audio: String) {
+        if (audio.isEmpty()) return
+        playedAudio.remove(audio); playedAudio.add(audio)
+        while (playedAudio.size > 300) playedAudio.remove(playedAudio.first())
+    }
+
+    // A copy that arrived by itself is dropped once its audio has sounded. Whatever the owner picked
+    // on the screen ("sel", "pick") and round steps taken from the relay history ("sel") always play.
+    private fun dropPlayedCopies() {
+        val n = playQueue.size
+        playQueue.removeAll { !it.has("sel") && !it.optBoolean("pick") && it.optString("audio") in playedAudio }
+        if (playQueue.size < n) LogBus.add(tr("повтор не играю: ${n - playQueue.size} ч. уже звучали", "not repeating: ${n - playQueue.size} parts already played"))
     }
 
     private fun pruneCache() {
@@ -3487,6 +3675,11 @@ class BridgeService : Service() {
                         return
                     }
                     val mode = if (pendingSynth.get() > 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                    if (mode == TextToSpeech.QUEUE_FLUSH && liveCues.isNotEmpty()) {
+                        // QUEUE_FLUSH cuts a sounding live cue and may never call back: forget it and release the hold
+                        liveCues.clear()
+                        if (cueHold && cuePlayer == null) unduckPlayer()
+                    }
                     try { tts?.speak(spoken(proj), mode, null, myAnnounceId) }
                     catch (_: Exception) { main.post(proceed) }
                 }
@@ -3543,6 +3736,7 @@ class BridgeService : Service() {
                 )
                 setDataSource(f.absolutePath)
                 setOnCompletionListener {
+                    lastPlaybackEndTs = System.currentTimeMillis()
                     main.post {
                         if (!alive) return@post
                         // v0.15: в «беззвучной паузе» файл доигрывает молча — не двигаем очередь,
@@ -3568,6 +3762,7 @@ class BridgeService : Service() {
                     }
                 }
                 setOnErrorListener { _, w, e ->
+                    lastPlaybackEndTs = System.currentTimeMillis()   // v1.70: a part that died mid-play also ends playback
                     LogBus.add(tr("ошибка плеера $w/$e", "player error $w/$e"))
                     main.post {
                         if (alive) { currentFile = null; playNext() }
@@ -3580,7 +3775,7 @@ class BridgeService : Service() {
                 start()
                 // v1.15: ожидание реплики у kickPlayback ограничено 3с — если фраза ещё
                 // звучит, новая часть сразу встаёт на удержание с нуля и ждёт её конца
-                if (cueHold || cuePlayer != null) {   // ttsSpeaking гаснет от живого объявления, а файловая фраза ещё звучит
+                if (cueHold || cuePlayer != null || liveCueActive()) {   // ttsSpeaking гаснет от живого объявления, а файловая фраза ещё звучит
                     cueHoldAtMs = seekTo      // точка — начало ЭТОЙ части, а не прежнего плеера
                     if (!cueHold) {
                         cueHold = true
@@ -3664,6 +3859,12 @@ class BridgeService : Service() {
                                 ttsSpeaking = true
                                 ttsSpeakStartTs = System.currentTimeMillis()   // v0.46
                             }
+                            // Live cue: hold the answer only once it really sounds; a cue waiting behind synthesis must not mute it.
+                            if (utteranceId?.startsWith("cue_") == true) {
+                                val id = utteranceId
+                                liveCues[id] = System.currentTimeMillis()
+                                main.post { if (alive && playing && !paused && liveCues.containsKey(id)) holdAnswerForCue() }
+                            }
                         }
                         // v0.51 (ревью): объявление проекта идёт с QUEUE_FLUSH и обрывает
                         // синтез реплики в файл. Обрезанный wav (>200 байт) осел бы в кэше
@@ -3689,6 +3890,7 @@ class BridgeService : Service() {
                             }
                             ttsSpeaking = false
                             lastTtsEndTs = System.currentTimeMillis()
+                            if (utteranceId?.startsWith("cue_") == true) liveCueEnded(utteranceId)
                             // симметрия с onDone/onError: оборванное объявление не должно
                             // вешать озвучку на страховочные 3.5с
                             if (utteranceId == announceId) announceProceed?.let { main.post(it) }
@@ -3707,6 +3909,7 @@ class BridgeService : Service() {
                             }
                             ttsSpeaking = false
                             lastTtsEndTs = System.currentTimeMillis()
+                            if (utteranceId?.startsWith("cue_") == true) liveCueEnded(utteranceId)
                             if (utteranceId == announceId) announceProceed?.let { main.post(it) }
                         }
                         @Suppress("OVERRIDE_DEPRECATION")
@@ -3722,6 +3925,7 @@ class BridgeService : Service() {
                             }
                             ttsSpeaking = false
                             lastTtsEndTs = System.currentTimeMillis()
+                            if (utteranceId?.startsWith("cue_") == true) liveCueEnded(utteranceId)
                             if (utteranceId == announceId) announceProceed?.let { main.post(it) }
                         }
                     })
@@ -4135,7 +4339,10 @@ class BridgeService : Service() {
             // сообщение по сроку. Молчит — проба не уходит, сервер по сроку примет команду.
             val byProbe = probeNext && seg.size() >= sr * 2 * 4 && segSpeechMs >= 300
             val byLen = seg.size() >= sr * 2 * 20
-            if (sendNowReq || byPause || byLen || byProbe) {
+            // v1.58: от 4с звука — та же длина, что у проверенной пробы v1.42 (ревью: 1.5с мало, чтобы
+            // отличить «замолчал» от «задумался и продолжил»)
+            val byCutNow = cutNowUtt.isNotEmpty() && cutNowUtt == uttId && seg.size() >= sr * 2 * 4
+            if (sendNowReq || byPause || byLen || byProbe || byCutNow) {
                 val hasSpeech = segSpeechMs >= 300
                 if (sendNowReq) {
                     finalizeReq = false
@@ -4176,8 +4383,11 @@ class BridgeService : Service() {
                 }
                 // v1.42: «обрезан посреди речи» — по длине или пробой, но не на паузе: сервер
                 // не финализирует стоп-слово в хвосте такого куска, пока не увидит следующий
-                val cutMid = if (byPause) "" else if (byLen) "len" else if (byProbe) "probe" else ""
+                val cutMid = if (byPause) "" else if (byLen) "len" else if (byProbe || (byCutNow && hasSpeech)) "probe" else ""
                 probeNext = hasSpeech && cutMid == "len"
+                cutNowUtt = ""   // любой закрытый кусок отвечает серверу на отложенное стоп-слово
+                // v1.58: кусок без речи тоже уходит — сервер увидит пустоту и отправит сразу, а не по сроку
+                if (!hasSpeech && byCutNow) uploadSeg(seg.toByteArray(), false)
                 if (hasSpeech) {
                     uploadSeg(seg.toByteArray(), false, cut = cutMid); uttSpeechMs += segSpeechMs; segLiveMs = 0; lastFinalTs = now
                     lastRealSpeechTs = now   // v0.98: подтверждённая речь продлевает придержку
@@ -4539,6 +4749,7 @@ class BridgeService : Service() {
     // v0.49: накопленное при подключении лежит в heldQueue и ждёт явной команды.
     // Возврат true = было что проиграть, в сеть за историей идти не нужно.
     fun playHeld(): Boolean {
+        heldQueue.removeAll { it.optString("audio") in playedAudio }   // heard meanwhile another way
         if (heldQueue.isEmpty()) return false
         val n = heldQueue.size
         while (heldQueue.isNotEmpty()) playQueue.addLast(heldQueue.removeFirst())
@@ -4553,8 +4764,10 @@ class BridgeService : Service() {
     // v0.75: идёт ли сейчас зазор между каналами и кому отвечать, пока он идёт.
     // Экран превращает круг в «ответить в X» — не надо вспоминать, кто только что говорил.
     // идёт ли прямо сейчас зазор между каналами (окно на твой ответ)
+    // v1.59: + the next channel still waits in the queue — otherwise a dropped round step left the gap open forever
     private fun gapOpen(): Boolean =
-        boundarySid != null && System.currentTimeMillis() < boundaryHoldUntil
+        boundarySid != null && System.currentTimeMillis() < boundaryHoldUntil &&
+            playQueue.any { it.optString("session") == boundarySid }
 
     // v1.46: правая кнопка гарнитуры в зазоре между каналами или в ожидании хвоста = «дальше»:
     // не ждать, играть следующего. Раньше она там шла в onCancel — «отменено» и та же тишина.
@@ -4587,7 +4800,7 @@ class BridgeService : Service() {
     // v1.16-fix: ручной выбор другого канала во время озвучки главнее «ответь договорившему» —
     // иначе тап по кругу в зазоре увёл бы диктовку обратно в того, кого юзер уже сменил
     fun boundaryReplySid(): String =
-        if (boundarySid != null && System.currentTimeMillis() < boundaryHoldUntil &&
+        if (gapOpen() &&
             !(manualPinHolds() && Cfg.replyTarget.isNotEmpty() && Cfg.replyTarget != lastSession)
         ) (lastSession ?: "") else ""
 
@@ -4682,7 +4895,7 @@ class BridgeService : Service() {
         // v0.78 (боевое: «выбрал слушать voicebridge — заиграл playbook»): выбранный канал
         // идёт ПЕРВЫМ. addLast ставил его за теми частями, что уже ждали в playQueue, и
         // юзер слышал чужой ответ вместо выбранного. reversed() сохраняет порядок частей.
-        for (o in mine.reversed()) playQueue.addFirst(o)
+        for (o in mine.reversed()) playQueue.addFirst(o.put("pick", true))   // v1.62: явный выбор мимо справедливой очереди
         // и снимаем «доигрываю сообщение текущего канала»: иначе остаток чужого многочастного
         // ответа всё равно шёл бы первым, а юзер явно выбрал этот канал (он сыграет следом)
         currentSid = null
@@ -4751,6 +4964,196 @@ class BridgeService : Service() {
                 }
             } catch (e: Exception) { main.post { LogBus.add(tr("крайнее: ошибка ${e.message?.take(60)}", "latest: error ${e.message?.take(60)}")) } }
         }.start()
+    }
+
+    // ── v1.51: стартовый круг (слово юзера 25.10) ─────────────────────────
+    // «Ввести в курс по очереди»: последнее сообщение каждого канала набора, в порядке выбора;
+    // юзер отвечает голосом — ответ ушёл, играет следующий. После последнего — обычная гонка.
+    // Последнее берётся с релея как есть (даже если уже слышано): решение юзера — без сводок.
+    private val roundQueue = ArrayDeque<String>()
+    private var roundSid: String? = null
+    private var roundMicLowered = false  // v1.55: round lowered an empty mic; give it back if no step played
+    private var roundStepTs = 0L     // когда зазвучал текущий шаг; 0 — ещё не звучал
+    private var roundTotal = 0
+
+    // v1.66 (word of the owner 21.11): "reply to everyone who waits". With the mic asleep sessions
+    // read out one after another and only the last can be answered. A session waits from the moment
+    // its voice played until a message to it is confirmed sent. Started only by the button.
+    private val waitingSince = LinkedHashMap<String, Long>()
+
+    private fun markWaiting(sid: String) {
+        if (sid.isEmpty()) return
+        waitingSince.remove(sid); waitingSince[sid] = System.currentTimeMillis()
+    }
+
+    private fun clearWaiting(sid: String, began: Long) {
+        val t = waitingSince[sid] ?: return
+        if (began >= t) waitingSince.remove(sid)   // a late confirmation of an older reply must not clear a newer wait
+    }
+
+    fun waitingSids(): List<String> {
+        val cut = System.currentTimeMillis() - 3 * 3600000L
+        return waitingSince.filter { it.value >= cut && audible(it.key) }.keys.toList()
+    }
+
+    fun roundActive(): Boolean = roundSid != null
+
+    fun roundStatus(): String =
+        roundSid?.let { "${nameOf(it)} (${roundTotal - roundQueue.size}/$roundTotal)" }.orEmpty()
+
+    // v1.53 (слово юзера 25.10: «убирай»): в круг не берём каналы, молчащие больше суток —
+    // набор копит старьё, а круг из устаревших сессий — потеря времени на ходу.
+    // Канал без записи в книге (время неизвестно) не выкидываем.
+    fun roundSids(): List<String> {
+        val cut = System.currentTimeMillis() - 86400000L
+        val book = SessionBook.all().associateBy { it.sid }
+        return picked().filter { val t = book[it]?.lastTs ?: 0L; t == 0L || t >= cut }
+    }
+
+    fun roundNames(): String = roundSids().joinToString(", ") { nameOf(it) }
+
+    fun startRound(waiting: Boolean = false) {
+        if (waiting && Cfg.voiceOff && waitingSince.isNotEmpty()) toggleVoiceOff(announce = false)   // audible() is false while voice is off
+        val sids = if (waiting) waitingSids() else roundSids()
+        if (sids.isEmpty()) { LogBus.add(tr("круг: в наборе нет каналов, говоривших за сутки", "round: no picked channel spoke within a day")); return }
+        val stale = if (waiting) 0 else picked().size - sids.size
+        if (stale > 0) LogBus.add(tr("круг: $stale молчат больше суток — пропускаю", "round: $stale silent for over a day — skipping"))
+        if (Cfg.voiceOff) toggleVoiceOff(announce = false)
+        touchUser()
+        roundMicLowered = false
+        // v1.55 (скрин юзера 27.10: тап по кругу включил рацию и поднял микрофон «слушаю, another session»,
+        // через 3с запущен круг — шаг ждал «ты диктуешь», юзер глушил его руками). Круг = «сначала
+        // послушать»: пустой поднятый микрофон опускаем, иначе придержка держит шаг до 20с.
+        // Начатую речь не трогаем — она по-прежнему держит шаг до отправки.
+        if (listening && !speechInFlight()) {
+            listenIsResume = false
+            stopListening(keepButton = true)   // keepalive holds the headset button until the step plays
+            roundMicLowered = true
+            LogBus.add(tr("круг: микрофон опущен — сначала слушаем", "round: microphone lowered — listening first"))
+        }
+        roundQueue.clear(); roundQueue.addAll(sids); roundTotal = sids.size
+        LogBus.add(tr("круг по каналам: ", "round over channels: ") + sids.joinToString(", ") { nameOf(it) })
+        roundNext()
+    }
+
+    // ручной пропуск текущего шага (та же кнопка во время круга)
+    fun roundSkip() {
+        val cur = roundSid ?: return
+        LogBus.add(tr("круг: пропускаю «${nameOf(cur)}»", "round: skipping “${nameOf(cur)}”"))
+        roundNext()
+    }
+
+    // Ответ ушёл. Засчитываем только диктовку, начатую после того, как шаг зазвучал:
+    // запоздалое подтверждение прошлого ответа не должно проскочить через следующий канал.
+    // Ответ другому каналу (живой ответ сыграл после шага) шаг не закрывает.
+    private fun roundAnswered(sid: String, began: Long) {
+        val cur = roundSid ?: return
+        if (sid != cur || roundStepTs == 0L || began < roundStepTs) return
+        main.postDelayed({ if (alive && roundSid == cur) roundNext() }, 1500)
+    }
+
+    private var roundGen = 0
+
+    // v1.52 (слово юзера 25.10: «да, переходит»): шаг прозвучал, а юзер промолчал до сна
+    // микрофона или сказал «отбой» — ответа не будет, круг идёт к следующему каналу.
+    private fun roundIdle() {
+        val cur = roundSid ?: return
+        if (roundStepTs == 0L) return
+        val gen = roundGen
+        noAutoWakeUntil = 0L   // «отбой» внутри круга = «дальше», следующий шаг должен поднять микрофон
+        LogBus.add(tr("круг: на «${nameOf(cur)}» без ответа — дальше", "round: no reply to “${nameOf(cur)}” — next"))
+        main.postDelayed({ if (alive && roundGen == gen && roundSid == cur) roundNext() }, 1000)
+    }
+
+    private fun roundNext() {
+        roundStepTs = 0L
+        val gen = ++roundGen
+        var sid: String? = null
+        while (roundQueue.isNotEmpty()) {
+            val s = roundQueue.removeFirst()
+            if (audible(s)) { sid = s; break }   // канал вынули из набора посреди круга — пропускаем
+        }
+        roundSid = sid
+        // v1.62: отложенные живые ответы этого канала становятся его шагом; круг кончился — все
+        // отложенные идут в очередь (дальше — кто первый)
+        val release = roundHeld.filter { sid == null || it.optString("session") == sid }
+        if (release.isNotEmpty()) {
+            roundHeld.removeAll(release)
+            playQueue.addAll(release)
+        }
+        if (sid == null) {
+            if (roundTotal > 0) LogBus.add(tr("круг закончен — дальше кто первый", "round finished — first come, first played"))
+            roundTotal = 0
+            if (release.isNotEmpty()) kickPlayback()
+            if (roundMicLowered) {
+                roundMicLowered = false
+                if (Cfg.handsFree && !listening && !playing && !dictHold && playQueue.isEmpty()) startListening()
+            }
+            return
+        }
+        // свежий ответ этого канала уже играет или ждёт в очереди — он и есть последнее
+        if (playing && currentSid == sid) { roundStepTs = System.currentTimeMillis(); return }
+        val name = nameOf(sid)
+        // шаг так и не зазвучал (звук не скачался) — не висеть вечно. Пока юзер диктует или играет
+        // чужое, шаг ждёт законно: срок откладывается. Сработал — шаг убирается из очереди.
+        lateinit var watch: Runnable
+        watch = Runnable {
+            if (!alive || roundGen != gen || roundSid != sid || roundStepTs != 0L) return@Runnable
+            if (listening || dictHold || playing) { main.postDelayed(watch, 15000); return@Runnable }
+            playQueue.removeAll { it.optBoolean("round") && it.optString("session") == sid }
+            LogBus.add(tr("круг: «$name» не зазвучал — дальше", "round: “$name” did not play — next"))
+            roundNext()
+        }
+        main.postDelayed(watch, 90000)
+        dropPlayedCopies()   // else the step would wait 90 s for copies playNext throws away
+        val queued = playQueue.filter { it.optString("session") == sid }
+        if (queued.isNotEmpty()) { for (e in queued) e.put("round", true); kickPlayback(); return }
+        Thread {
+            var items = try { lastMessageItems(sid) } catch (_: Exception) { null }
+            if (items == null) {   // мигнула связь — один повтор, неуслышанным канал не пропускаем молча
+                try { Thread.sleep(2000) } catch (_: InterruptedException) {}
+                items = try { lastMessageItems(sid) } catch (_: Exception) { null }
+            }
+            main.post {
+                if (!alive || roundSid != sid || roundGen != gen) return@post
+                // v1.71: the live answer of this channel came while the history was loading: it is the step
+                if (roundStepTs != 0L) return@post
+                if (playing && currentSid == sid) { roundStepTs = System.currentTimeMillis(); return@post }
+                dropPlayedCopies()
+                val live = playQueue.filter { it.optString("session") == sid }
+                if (live.isNotEmpty()) { for (e in live) e.put("round", true); kickPlayback(); return@post }
+                if (items == null) {
+                    LogBus.add(tr("круг: нет связи с релеем, «$name» пропущен", "round: no relay connection, “$name” skipped"))
+                    roundNext(); return@post
+                }
+                if (items.isEmpty()) {
+                    LogBus.add(tr("круг: у «$name» нечего играть — дальше", "round: nothing to play from “$name” — next"))
+                    roundNext(); return@post
+                }
+                heldQueue.removeAll { it.optString("session") == sid }   // накопленное этого канала покрыто последним
+                playFrom(sid, name, items, keepTarget = false, round = true)
+            }
+        }.start()
+    }
+
+    // Части последнего сообщения канала из /history релея (вызывать не с главного потока).
+    private fun lastMessageItems(sid: String): List<Pair<String, Long>>? {
+        val hraw = Net.get(Cfg.pin, "${Cfg.url}/history?token=${Cfg.token}&session=$sid&limit=30") ?: return null
+        val evs = JSONObject(hraw).optJSONArray("events") ?: return null
+        var lastId = ""; var lastTs = 0L
+        for (i in 0 until evs.length()) {
+            val ev = evs.getJSONObject(i)
+            if (ev.optString("audio").isEmpty()) continue
+            if (ev.optLong("ts") > lastTs) { lastTs = ev.optLong("ts"); lastId = ev.optString("msgid", ev.optString("ts")) }
+        }
+        if (lastId.isEmpty()) return emptyList()
+        val parts = ArrayList<Pair<Int, String>>()
+        for (i in 0 until evs.length()) {
+            val ev = evs.getJSONObject(i)
+            if (ev.optString("audio").isNotEmpty() && ev.optString("msgid", ev.optString("ts")) == lastId)
+                parts.add(Pair(ev.optInt("part", 1), ev.optString("audio")))
+        }
+        return parts.sortedBy { it.first }.map { Pair(it.second, lastTs) }
     }
 
     // v0.7.4 (слово юзера «кнопка — сразу ответ, БЕЗ прослушивания»): свежайшая сессия релея становится
@@ -4874,7 +5277,7 @@ class BridgeService : Service() {
     // Будят его три вещи: кнопка гарнитуры, тангента на экране и приход ответа
     // (playNext поднимает микрофон после озвучки, если не включён ручной mute).
     private fun sleepAfterSend() {
-        if (!listening) return
+        if (!listening) { releaseBoundary(); return }
         stopListening(keepButton = true)
         micAsleep = true
         // v0.51 (ревью, КРИТИЧНО): utt закрыт — телефоном или сервером, — и этот id больше не наш.
@@ -4891,12 +5294,16 @@ class BridgeService : Service() {
         LogBus.add(tr("сообщение ушло — микрофон спит (разбудит кнопка, тангента или ответ)", "message sent — mic asleep (button, push-to-talk or a reply will wake it)"))
         // v0.65: прошлая сессия получила ответ — зазор на границе сессий больше не нужен,
         // очередь едет дальше немедленно, не досиживая свой потолок.
-        if (boundarySid != null) {
-            boundarySid = null
-            boundaryHoldUntil = 0L
-            LogBus.add(tr("ответ отправлен — пускаю следующую сессию", "reply sent — letting the next session through"))
-            kickPlayback()
-        }
+        releaseBoundary()
+    }
+
+    // v1.59: the gap no longer expires, so every path that delivers a reply must open it
+    private fun releaseBoundary() {
+        if (boundarySid == null) return
+        boundarySid = null
+        boundaryHoldUntil = 0L
+        LogBus.add(tr("ответ отправлен — пускаю следующую сессию", "reply sent — letting the next session through"))
+        kickPlayback()
     }
 
     // v0.5 (слово юзера «упростить отправление голосом»): АВТО-ОТПРАВКА ПО ТИШИНЕ в безруком режиме.
@@ -5113,9 +5520,14 @@ class BridgeService : Service() {
                 LogBus.add(tr("70с молчания — микрофон спит; разбудит ответ, кнопка или тангента", "70s of silence — mic asleep; a reply, button or push-to-talk will wake it"))
                 if (Cfg.whisper && recThread != null) cancelReq = true
                 sleepAfterSend()
+                roundIdle()   // v1.52
                 main.postDelayed(this, 30000)
                 return
             }
+            // v1.62: круг держит живые ответы остальных каналов — шаг, после которого ничего не
+            // происходит (кнопочный режим: микрофон сам не встал, сна не будет), не держит их вечно
+            if (roundSid != null && roundStepTs != 0L && !listening && !playing && !dictHold &&
+                now - roundStepTs > 90000 && now - maxOf(lastPlaybackTs, lastPlaybackEndTs, userActionTs) > 60000) roundIdle()
             if (Cfg.handsFree && listening && !playing && idleFor > 300000) {
                 // v0.61: в режиме «только слово и кнопка» таймеров, которые отправили бы черновик
                 // раньше, БОЛЬШЕ НЕТ — значит накопленное здесь может быть живым сообщением, а не
@@ -5263,7 +5675,7 @@ class BridgeService : Service() {
 
     private fun send(text: String, attempt: Int = 0, began: Long = takeDraftStart()) {
         val sentAt = System.currentTimeMillis()
-        val sid = Cfg.replyTarget.ifEmpty { lastSession ?: "" }
+        val sid = Cfg.replyTarget.ifEmpty { lastSession?.takeIf { !SessionBook.isMuted(it) } ?: "" }   // v1.61: never into a removed channel
         val projLabel = SessionBook.all().firstOrNull { it.sid == sid }?.proj ?: lastProj
         if (sid.isEmpty()) {
             LogBus.add(tr("не знаю, в какую сессию отправлять (ещё не было озвучек)", "don't know which session to send to (no playback yet)"))
@@ -5338,7 +5750,9 @@ class BridgeService : Service() {
                         } catch (_: Exception) {}
                         LogBus.add(tr("отправлено в «${projLabel ?: "?"}»: ${text.take(60)}", "sent to “${projLabel ?: "?"}”: ${text.take(60)}"))
                         // v0.69: эхо для ленты-чата — сам движок не меняется (см. Feed.kt)
-                        if (began >= speakerStartTs) answeredCurrent = true   // v0.81; v1.43: начало черновика, см. utt_sent
+                        if (began >= speakerStartTs) { answeredCurrent = true; releaseBoundary() }   // v0.81; v1.43: начало черновика, см. utt_sent; v1.59
+                        roundAnswered(sid, began)   // v1.51
+                        clearWaiting(sid, began)   // v1.66
                         // v0.85: ручной выбор действовал на это сообщение (v1.16-fix: если оно ушло
                         // в него и отправлено после выбора)
                         if (sid == Cfg.replyTarget && sentAt >= manualPinTs) manualPinTs = 0L

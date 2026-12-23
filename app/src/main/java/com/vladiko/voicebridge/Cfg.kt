@@ -118,6 +118,7 @@ object SessionBook {
 
     private val map = LinkedHashMap<String, Entry>()
 
+    @Synchronized
     fun load(ctx: Context) {
         map.clear()
         try {
@@ -132,6 +133,7 @@ object SessionBook {
         } catch (_: Exception) {}
     }
 
+    @Synchronized
     fun save(ctx: Context) {
         try {
             val arr = org.json.JSONArray()
@@ -154,16 +156,19 @@ object SessionBook {
         val e = map.getOrPut(sid) { Entry(sid, proj, ts, false) }
         if (proj.isNotEmpty()) e.proj = proj
         if (ts > e.lastTs) e.lastTs = ts
-        while (map.size > 20) map.remove(map.keys.first())
+        // v1.61: evict the oldest NOT removed channel — a lost "muted" mark would make it talk again
+        while (map.size > 20) map.remove(map.keys.firstOrNull { it != sid && map[it]?.muted != true } ?: map.keys.first())
         save(ctx)
         return e
     }
 
+    @Synchronized
     fun isMuted(sid: String): Boolean = map[sid]?.muted == true
 
     // v0.82: канал можно убрать из списка совсем (тестовые/отработавшие «мозолят глаза»).
     // Момент удаления помним: релей отдаёт свою историю каждые 15с, и без этого строка
     // возвращалась бы сама. Канал вернётся, когда РЕАЛЬНО ответит что-то новое.
+    @Synchronized
     fun forget(ctx: Context, sid: String) {
         map.remove(sid)
         val p = ctx.getSharedPreferences("bridge", Context.MODE_PRIVATE)
@@ -209,7 +214,9 @@ object SessionBook {
 
     fun forgotTs(ctx: Context, sid: String): Long =
         ctx.getSharedPreferences("bridge", Context.MODE_PRIVATE).getLong("forgot_$sid", 0L)
+    @Synchronized
     fun all(): List<Entry> = map.values.sortedByDescending { it.lastTs }
+    @Synchronized
     fun setMuted(ctx: Context, sid: String, m: Boolean) {
         map[sid]?.muted = m; save(ctx)
     }

@@ -23,10 +23,14 @@
 //  - abandoned utts are delivered with an explicit marker;
 //  - a bad file can no longer abort the whole tick (per-file try/catch).
 //
-// Runs as pm2 process `voice-whisper`, niced so other services on the box never starve.
+// Runs as pm2 process `voice-whisper`. The voice link is latency-critical: with passwordless sudo the transcriber
+// renices itself to -5 (whisper-cli inherits it); without sudo whisper runs under nice 10 so the box never starves.
+// Under load a niced 20 s segment could take up to 120 s and hit the timeout (a lost segment).
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+let reniced = false;
+try { execFileSync('sudo', ['-n', 'renice', '-n', '-5', '-p', String(process.pid)], { stdio: 'ignore', timeout: 5000 }); reniced = true; } catch (_) { /* no sudo — normal priority; whisper then runs under nice below */ }
 const https = require('https');
 
 const DIR = path.join(process.env.HOME, 'voice_bridge');
@@ -35,7 +39,7 @@ const CFG = JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8'));
 const WHISPER = path.join(process.env.HOME, 'whisper.cpp', 'build', 'bin', 'whisper-cli');
 const MODEL = path.join(process.env.HOME, 'whisper.cpp', 'models', 'ggml-base.bin');
 const PORT = CFG.port || 8443;
-// Язык распознавания для whisper-cli -l: "auto" (по умолчанию), "en", "ru"… Владельцу — WHISPER_LANG=ru.
+// Recognition language for whisper-cli -l: "auto" (default), "en", "ru"...
 const WHISPER_LANG = process.env.WHISPER_LANG || 'auto';
 // English commands only off a pure-Russian setup: there the old Russian rules stay exactly as they were.
 const EN_CMDS = WHISPER_LANG !== 'ru';
@@ -121,6 +125,15 @@ function stripSendWord(text) {
 // Старый телефон метки не шлёт — ведёт себя как раньше.
 const SEND_WAIT_LEN = 12000;   // проба 4с + отгрузка по мобильной сети + очередь whisper
 const SEND_WAIT_PROBE = 25000;
+// v1.58 (лог 28.10 06:36: на ветру в куске после «Отправляй» распознавалка находила «Р», «К.»,
+// «а» — и трижды подряд это сочли продолжением речи, отправка ушла через две минуты). Пока
+// стоп-слово ждёт решения, кусок из одной согласной буквы — шум, а не речь. Ревью: гласные и
+// короткие слова («а», «и», «но», «да», «не») — живое начало фразы, их не трогаем.
+const isJunk = (t) => /^[бвгджзйклмнпрстфхцчшщ]$/.test(t.toLowerCase().replace(/[^а-яёa-z]/g, ''));
+// v1.59: хвост после финала короче 4 слов — шум ветра («Мен», «Та.», «, блядь.»), а не продолжение речи
+// Any script counts as a word (auto language); scripts without spaces (Chinese, Japanese) are never "short".
+const isShortTail = (t) => !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u.test(t) &&
+  t.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length < 4;
 // pend — отложенное стоп-слово {seq, word, deadline} или null; text — весь текст utt с этим
 // сегментом; segText — текст этого сегмента; cut — метка сегмента ('', 'len', 'probe').
 // Возврат: { pend, word, note } — word не пуст = финализировать по стоп-слову сейчас.
@@ -219,7 +232,19 @@ function parseCmd(text) {
       w.every((x) => FILLER.test(x) || /^бой$/.test(x))) return { cmd: 'sleep' };
   if (w.some((x) => /^отвечай(те)?$/.test(x)) && w.some((x) => x.startsWith('последн')) && w.length <= 4)
     return { cmd: 'unpin' };
+  // v1.61 (owner's word 18.11): «убери канал» takes the speaking channel out of the working set
+  // until he returns it on the screen («отбой» stays a one-time skip). The verb must open the
+  // phrase (after fillers) and name its object, the whole phrase at most three real words:
+  // «убери канал из конфига и собери» is work speech and must reach the session.
+  const real = w.filter((x) => !FILLER.test(x));
+  if (real.length >= 2 && real.length <= 3 && /^(убери|уберите|отключи|отключите|выключи|выключите)$/.test(real[0]) &&
+      real.slice(1).some((x) => /^канал/.test(x) || isSessionWord(x)) &&
+      real.slice(1).every((x) => /^канал/.test(x) || isSessionWord(x) || /^(эт|эту|этот|этой|ту|тот|текущ)/.test(x)))
+    return { cmd: 'drop' };
   if (!hasSwitch) return null;
+  // Hub pinning («переключи меня на Опус 4.6», «на Gemini 3») is a phrase for the hub, not a
+  // channel switch: a model name in the phrase means the digits are its version, not a channel.
+  if (w.some((x) => /^(опус|opus|джемин|gemini|флэш|флеш|flash|фейбл|fable|сонет|sonnet|хайку|haiku|модел|агент|клод|claude)/.test(x))) return null;
   for (const x of w) {
     if (/^[1-9]$/.test(x)) return { cmd: 'switch', n: parseInt(x, 10) };
     if (NUM_WORD[x]) return { cmd: 'switch', n: NUM_WORD[x] };
@@ -305,8 +330,11 @@ function newState(utt) {
 
 function transcribe(wav) {
   try {
-    const out = execFileSync('nice', ['-n', '10', WHISPER, '-m', MODEL, '-f', wav, '-l', WHISPER_LANG, '-nt', '-t', '3'],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 120000 });
+    // 27.09: greedy decoding (-bs 1 -bo 1): beam search spent 15 of 20 s per segment on decoding; same text, 5x faster
+    const wargs = ['-m', MODEL, '-f', wav, '-l', WHISPER_LANG, '-nt', '-t', '3', '-bs', '1', '-bo', '1'];
+    const opts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 120000 };
+    // Renice failed (no sudo): keep whisper under nice so it never starves the other services on the box.
+    const out = reniced ? execFileSync(WHISPER, wargs, opts) : execFileSync('nice', ['-n', '10', WHISPER, ...wargs], opts);
     return out.replace(/\s+/g, ' ').trim();
   } catch (e) {
     log(`whisper err on ${path.basename(wav)}: ${e.message}`);
@@ -327,6 +355,12 @@ async function finalize(utt, st, why) {
       log(`utt ${utt}: срезано стоп-слово "${r.word}"`);
       text = r.text;
     }
+  }
+  // v1.59 (29.10: «Мен», «Та.» доехали в сессию отдельными сообщениями). Хвост после финала на улице —
+  // почти всегда ветер; по слову владельца (v1.42) хвост не спасаем, но живую фразу из 4+ слов — да.
+  if (why === 'abandoned' && st.orphan && text && isShortTail(text)) {
+    log(`utt ${utt}: хвост "${text}" после отправки — короче 4 слов, шум, в сессию не шлю`);
+    text = '';
   }
   if (why === 'abandoned' && text) text = '(обрывок диктовки, доехал с опозданием) ' + text;
   // v0.54: команда рации перехватывается ЗДЕСЬ и в сессию не уходит. Гейт по версии клиента
@@ -459,10 +493,29 @@ async function tick() {
         try { cut = fs.readFileSync(cutMark(utt, seq), 'utf8').trim(); fs.unlinkSync(cutMark(utt, seq)); } catch (_) {}
         if (fin) cut = '';
         const size = fs.statSync(full).size;
-        let text = '';
+        let segText = '';
         if (size > 100) {
           const t0 = Date.now();
-          text = stripNoise(transcribe(full));
+          const raw = transcribe(full);
+          const clean = stripNoise(raw);
+          const junk = clean && st.sendPend && seq > st.sendPend.seq && isJunk(clean);
+          if (junk) log(`utt ${utt} seg ${seq}: "${clean}" после отложенного "${st.sendPend.word}" — шум, не речь`);
+          const text = junk ? '' : clean;
+          segText = text;
+          // 27.09: two long dictations came back empty in every segment and the audio was deleted — nothing to check.
+          //   An empty segment now keeps its audio (last 40) and logs its loudness: silence from the phone vs a deaf engine.
+          // Off by default: set KEEP_EMPTY=1 to keep the audio of empty segments for debugging.
+          if (!text && process.env.KEEP_EMPTY === '1') {
+            try {
+              const KEEP = path.join(__dirname, 'empty_keep'); fs.mkdirSync(KEEP, { recursive: true });
+              fs.copyFileSync(full, path.join(KEEP, `${utt}_${seq}.wav`));
+              const old = fs.readdirSync(KEEP).sort((a, b) => fs.statSync(path.join(KEEP, a)).mtimeMs - fs.statSync(path.join(KEEP, b)).mtimeMs);
+              for (const f of old.slice(0, Math.max(0, old.length - 40))) fs.unlinkSync(path.join(KEEP, f));
+              const vd = require('child_process').spawnSync('ffmpeg', ['-hide_banner', '-i', full, '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8', timeout: 15000 });
+              const mean = (String(vd.stderr).match(/mean_volume: (-?[\d.]+) dB/) || [])[1], max = (String(vd.stderr).match(/max_volume: (-?[\d.]+) dB/) || [])[1];
+              log(`utt ${utt} seg ${seq}: EMPTY — loudness mean ${mean} dB, max ${max} dB, engine raw ${JSON.stringify(String(raw).slice(0, 60))}; kept empty_keep/${utt}_${seq}.wav`);
+            } catch (e) { log(`utt ${utt} seg ${seq}: empty-keep failed ${e.message}`); }
+          }
           if (text) { st.text = (st.text + ' ' + text).trim(); st.emptyMs = 0; st.warned = false; }
           else st.emptyMs += (size / 32000) * 1000;   // сек звука без слов -> мс
           log(`utt ${utt} seg ${seq}: ${(size / 32000).toFixed(1)}s audio -> ${Date.now() - t0}ms, "${text.slice(0, 60)}"`);
@@ -476,9 +529,9 @@ async function tick() {
           st.finalDeadline = Date.now() + 15000;
           // v1.42: финал разрешает отложенное стоп-слово: слова в нём — речь шла дальше
           if (st.sendPend) {
-            if (text) {
+            if (segText) {
               log(`utt ${utt}: после "${st.sendPend.word}" речь продолжилась — не команда`);
-              st.keepLen = st.text.length - text.length - 1;
+              st.keepLen = st.text.length - segText.length - 1;
             } else st.sendWord = st.sendPend.word;
             st.sendPend = null;
           }
@@ -491,7 +544,10 @@ async function tick() {
         // но команды разбирались ТОЛЬКО на финале, а финала нет: юзер после «отбоя» молчит).
         // Короткая команда сна обязана срабатывать в потоке, как стоп-слово.
         {
-          const midCmd = parseCmd(st.text);
+          // v1.02 (боевое: «Отбой Отбой» не сработал, потому что НАКОПЛЕННЫЙ текст был уже
+          // длиннее четырёх слов). Проверяем и последний сегмент отдельно: команда почти
+          // всегда произносится одной короткой фразой после паузы.
+          const midCmd = parseCmd(st.text) || parseCmd(segText);
           if (midCmd && midCmd.cmd === 'sleep') {
             log(`utt ${utt}: КОМАНДА «отбой» в потоке из "${st.text.slice(0, 40)}" — закрываю`);
             await finalize(utt, st, 'cmd');
@@ -500,10 +556,13 @@ async function tick() {
         }
         // send-word arrived mid-stream: finalize as soon as every seq is here
         // v1.42: на сегменте, обрезанном посреди речи, — только после следующего (sendDecision)
-        const sd = sendDecision(st.sendPend, st.text, text, cut, seq, Date.now());
+        const sd = sendDecision(st.sendPend, st.text, segText, cut, seq, Date.now());
+        // v1.58: стоп-слово отложено — телефон (1.58+) по этому событию сразу закрывает текущий
+        // кусок, и решение приходит через секунды, а не через 20с ветра без паузы
+        if (sd.pend && sd.pend !== st.sendPend) relayPost('/uttcut', { utt, session_id: st.session });
         st.sendPend = sd.pend;
         // текст до отвергнутого обрубка включительно finalize не срезает как стоп-слово
-        if (sd.rejected) st.keepLen = st.text.length - text.length - 1;
+        if (sd.rejected) st.keepLen = st.text.length - segText.length - 1;
         if (sd.note) log(`utt ${utt}: ${sd.note}`);
         if (sd.word) {
           const word = sd.word;

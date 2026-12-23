@@ -459,6 +459,17 @@ function handler(req, res) {
 
     // v0.60: the transcriber warns the phone that "semantic silence" is accumulating -
     // the user needs a warning beep BEFORE sending, not the fact afterwards.
+    // v1.58: the transcriber held a send-word at the tail of a cut segment: the phone closes its
+    // current segment at once, so "done or not" is decided in seconds, not after 20 s of wind.
+    if (req.method === 'POST' && url.pathname === '/uttcut') {
+      readBody(req, (buf) => {
+        let body = {};
+        try { body = JSON.parse(buf.toString('utf8')); } catch (_) {}
+        broadcastPhones({ type: 'utt_cut', utt: body.utt || '', session: body.session_id || '', ts: Date.now() });
+        send(200, { ok: true });
+      });
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/uttwarn') {
       readBody(req, (buf) => {
         let body = {};

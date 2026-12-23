@@ -1,8 +1,5 @@
 # Claudio Code — how to use it
 
-<!-- DRAFT for the public repo (store build, English). Button and setting names must match
-     the English strings in MainActivity once the store build is checked on a phone. -->
-
 Claudio Code is a walkie-talkie between your phone and Claude Code sessions on your computer.
 You hear the replies in your earphones and answer by voice; the screen is only for when you
 want to step in by hand.
@@ -68,10 +65,8 @@ you have already started dictating.
   "send now" work too).
 - **"cancel"** — said on its own: erase the draft.
 
-<!-- TODO before publishing: the switchboard commands ("which sessions", "switch to <name>",
-     "switch to the second", "unpin", "over and out" = erase draft + put the mic to sleep) are
-     recognised on the relay (server side) and are Russian-only today. Either add English
-     phrases to the relay or drop this list from the public guide. -->
+Switching channels by voice ("which sessions", "switch to the second") is Russian-only for now;
+in English, pick the channel on the screen.
 
 If you have nothing to say, just stay quiet: after 70 seconds without a word the microphone
 goes to sleep by itself.
@@ -86,8 +81,21 @@ went to.
 ## Gap between channels
 
 When two channels reply back to back, after the first one the radio says "reply to X, next,
-Y" and gives you 12 seconds. Start talking — the queue waits until you finish. Send — the next
-reply plays right away. Stay silent — it moves on by itself.
+Y" and waits for you. Start talking — the queue waits until you finish. Send — the next reply
+plays right away. Nothing to say — press "next track" on your headset and the next channel plays.
+
+## Many channels at once
+
+- **Active channels.** By default you hear all channels. In the channel list, "make active" picks
+  the ones you work with; "hear all channels · reset choice" goes back to everything.
+- **Catch up one by one.** With at least one active channel, the channel list shows
+  "▶ catch up one by one". It plays the latest reply of each active channel in turn and waits
+  for your answer; stay silent until the mic sleeps, or tap "skip ›" / "next ›", and it moves on.
+  Channels silent for over a day are left out.
+- **Reply to all.** When two or more sessions have spoken in the last 3 hours and are still waiting
+  for your answer, the main screen shows "↩ reply to all (N)": it walks you through them in turn.
+- **Hide a channel.** Long press a channel to take it out of the list. It comes back by itself
+  with its next reply, or tick it again under "✎ edit".
 
 ## Settings
 

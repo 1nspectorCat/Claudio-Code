@@ -1,6 +1,5 @@
 # Claudio Code — setting up your own relay (SETUP)
 
-<!-- DRAFT for the public repo (store build, English). -->
 
 There is no shared server: every user runs THEIR OWN bridge. Three parts:
 
@@ -43,7 +42,8 @@ Any Linux server with a public IP will do (the cheapest VPS is fine).
    (edge-tts + ffmpeg) and sent to the relay.
 3. In a session, start the inbox poller (the voice-bridge skill from the repository).
 
-<!-- TODO before publishing: readback.py must use an English edge-tts voice for public users. -->
+The default reply voice is `en-US-JennyNeural`. Any edge-tts voice works: set `"voice"` in
+`config.json` (list them with `edge-tts --list-voices`).
 
 ## 3. Phone (1 minute)
 
@@ -70,3 +70,10 @@ With pm2: `WHISPER_LANG=en pm2 start transcribe.js --name voice-whisper --update
 (or `env: { WHISPER_LANG: "en" }` in an ecosystem file). Server-side voice commands follow the
 same strict rule as the app: "send" / "send it" / "send please" / "send now" or "cancel" only
 as the last sentence of their own.
+
+Notes on `transcribe.js`:
+
+- On start it tries `sudo -n renice -5` on itself so recognition keeps up when the server is
+  busy. Without passwordless sudo nothing happens and whisper simply runs at a lower priority.
+- `KEEP_EMPTY=1` keeps the audio of the last 40 segments where nothing was recognized in
+  `empty_keep/` next to the script, for debugging. Off by default: no audio is stored.
