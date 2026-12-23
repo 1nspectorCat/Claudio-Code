@@ -1226,7 +1226,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     // Чей разговор показываем: solo → закреплённый адресат → последняя ИГРАВШАЯ.
-    // Только sid, никогда имя: у юзера документированно живут четыре «playbook» разом,
+    // Только sid, никогда имя: у юзера документированно живут четыре сессии с одним именем разом,
     // обратный поиск по имени показывал бы чужой разговор (ревью v0.69).
     private fun currentSid(): String {
         // v1.43: открытый для чтения канал главнее адресата — но только для ЛЕНТЫ; куда уйдёт
@@ -1294,7 +1294,7 @@ class MainActivity : AppCompatActivity() {
                 val stale = sid != feedSid
                 if (!stale) {
                     if (merged == null) {
-                        // сеть моргнула (штатно на самокате) — старые пузыри НЕ стираем
+                        // сеть моргнула (штатно на ходу) — старые пузыри НЕ стираем
                         renderFeed(buildRows(sid, lastMsgs), offline = true)
                     } else {
                         lastMsgs = merged
@@ -3608,7 +3608,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { settingsOverlay.visibility = View.GONE }
         })
 
-        // v1.04 (слово юзера: «надел наушники — работаю в них, снял дома — с телефона»)
+        // v1.04 (слово юзера: «надел наушники — работаю в них, снял — с телефона»)
         col.addView(switchRow(tr("сам следовать за наушниками", "follow the headphones automatically"),
             tr("надел — звук в них, снял — вслух; ничего не переключать руками", "put them on — sound goes there, take them off — it plays aloud; no manual switching"),
             { Cfg.autoRoute }, { Cfg.autoRoute = it }))

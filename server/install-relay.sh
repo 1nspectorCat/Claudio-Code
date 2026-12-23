@@ -22,10 +22,26 @@ if ! node -e "require('ws')" 2>/dev/null; then
   npm install --no-audit --no-fund ws
 fi
 
-# TLS pair: regenerate if EITHER half is missing (an unpaired cert breaks startup)
+# Public IP: env IP wins; curl needs -f (ifconfig.me can answer 200 with junk)
+# and -4 (a bare IPv6 makes an invalid URL); hostname -I is the offline fallback.
+IP="${IP:-$(curl -sf -4 -m 5 ifconfig.me || true)}"
+[ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+if ! echo "$IP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+  echo
+  echo "could not detect the external IPv4 (got: '$IP')"
+  echo "rerun with an explicit address:  IP=x.x.x.x bash install-relay.sh"
+  exit 1
+fi
+
+# TLS pair: regenerate if EITHER half is missing (an unpaired cert breaks startup).
+# The IP goes into subjectAltName: curl on the computer (--cacert) refuses a
+# certificate that does not name the address it connects to.
 if [ ! -f cert.pem ] || [ ! -f key.pem ]; then
   openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
-    -days 3650 -subj "/CN=claudio-relay" 2>/dev/null
+    -days 3650 -subj "/CN=claudio-relay" -addext "subjectAltName=IP:$IP" 2>/dev/null
+elif ! openssl x509 -in cert.pem -noout -text 2>/dev/null | grep -q "IP Address:$IP"; then
+  echo "warning: cert.pem does not name $IP — the computer's curl will reject it."
+  echo "  to fix: delete cert.pem and key.pem, rerun this script, re-scan the QR on the phone"
 fi
 PIN=$(openssl x509 -in cert.pem -outform DER | openssl dgst -sha256 | awk '{print $NF}')
 
@@ -79,16 +95,6 @@ if ! health; then
   exit 1
 fi
 
-# Public IP: env IP wins; curl needs -f (ifconfig.me can answer 200 with junk)
-# and -4 (a bare IPv6 makes an invalid URL); hostname -I is the offline fallback.
-IP="${IP:-$(curl -sf -4 -m 5 ifconfig.me || true)}"
-[ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
-if ! echo "$IP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
-  echo
-  echo "could not detect the external IPv4 (got: '$IP')"
-  echo "rerun with an explicit address:  IP=x.x.x.x bash install-relay.sh"
-  exit 1
-fi
 LINK="claudio://setup?url=https://$IP:$PORT&token=$TOKEN&pin=$PIN"
 
 echo
@@ -105,3 +111,13 @@ fi
 echo
 echo "manual option — paste into the app as one line:"
 echo "  https://$IP:$PORT|$TOKEN|$PIN"
+echo
+echo "── computer setup ──────────────────────────────────────"
+echo "save this as ~/.claude/voice/bridge/config.json on the computer with Claude Code:"
+echo
+echo "  {\"url\": \"https://$IP:$PORT\", \"token\": \"$TOKEN\", \"cacert\": \"cert.pem\"}"
+echo
+echo "and copy $DIR/cert.pem next to it (same folder)."
+echo
+echo "firewall: open TCP port $PORT in your cloud provider's panel"
+echo "  (and run: sudo ufw allow $PORT/tcp  if ufw is active)"

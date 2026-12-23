@@ -26,7 +26,7 @@ going on:
 - LONG press on the circle — turn the whole radio on or off.
 
 Below the circle: a hint (LONG press it to switch the send mode — on silence or only by the
-word), a "✕ cancel" button while you dictate and "🎙 interrupt and speak" while a reply plays.
+word and buttons; sending on silence needs hands-free mode or whisper), a "✕ cancel" button while you dictate and "🎙 interrupt and speak" while a reply plays.
 
 **Dock at the bottom:** pause/resume (when idle — replay the last reply), channels, log.
 
@@ -61,8 +61,10 @@ you have already started dictating.
 
 ## Voice
 
-- **"send"** — send what you dictated (it must be the last word; "send please" and
-  "send now" work too).
+- **"send"** — send what you dictated. It works in hands-free mode ("advanced" in the settings)
+  or with whisper; otherwise send with a second tap on the circle or with the headset button.
+  Say it as a phrase of its own, after a short pause: "send", "send it", "send please" or
+  "send now". Inside a sentence ("I'll send it tomorrow") it does not send.
 - **"cancel"** — said on its own: erase the draft.
 
 Switching channels by voice ("which sessions", "switch to the second") is Russian-only for now;

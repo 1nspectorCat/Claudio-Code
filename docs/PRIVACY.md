@@ -1,17 +1,28 @@
 # Privacy Policy — Claudio Code
 
-*Last updated: 2026-08-14*
+*Last updated: 2026-12-23*
 
-Claudio Code is a self-hosted voice walkie-talkie for AI coding sessions. It
-connects **only** to a relay server that you install and operate yourself.
+Claudio Code is a self-hosted voice walkie-talkie for AI coding sessions. The app's
+own network connections go to a relay server that you install and operate yourself.
+Speech services around it involve third parties, described below.
 
 ## What the app records
 
 The app records microphone audio **only while dictation is active** (a
 foreground-service notification with a microphone badge is always visible
-while it can listen). Recorded audio is sent over TLS **exclusively to the
-relay server address you configured** — a server you own. Nothing is sent
-anywhere else.
+while it can listen). How it is turned into text depends on your settings:
+
+- **Default: Android's speech recognizer.** The audio is handled by the speech
+  service installed on your phone, which may send it to Google or your phone
+  vendor under their privacy policy. The app sends the resulting text to your relay.
+- **Whisper (optional).** The app records the audio and sends it over TLS to your
+  relay, where whisper.cpp on your own server recognizes it.
+
+## Replies being read aloud
+
+The hook on your computer (`readback.py`) sends the text of each reply to
+Microsoft's online text-to-speech service (through `edge-tts`) to create the audio.
+The audio then goes to your relay and your phone.
 
 ## What the developer collects
 
@@ -21,15 +32,18 @@ receives your audio, your text, your token, or any telemetry.
 
 ## Where your data lives
 
-- Audio and transcribed text: on **your** relay server, under your control.
+- Reply audio, dictation and their text: kept on **your** relay server and in the app
+  on your phone.
 - Settings (relay address, access token, certificate fingerprint): stored
   locally on the device in app-private storage, excluded from cloud backup
   (`allowBackup=false`).
 
 ## Data sharing
 
-None. There are no third parties in this system unless you configure your own
-relay to add them.
+The developer shares nothing, because the developer receives nothing. The third
+parties involved are Microsoft (text of replies, for speech synthesis) and, with the
+default recognizer, Google or your phone vendor (your dictation audio). Claude Code
+itself receives your messages as it would if you typed them.
 
 ## Permissions
 

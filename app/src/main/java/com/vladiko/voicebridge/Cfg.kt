@@ -21,7 +21,7 @@ object Cfg {
     var autoSend = true     // v0.5: hands-free auto-send after silence (warn beep 4s, send 2s later)
     var btMic = true        // use headset (SCO/BLE) microphone for dictation
     var onlyHeadset = false // hold playback until headphones are connected
-    // v1.04 (слово юзера: «надел наушники — работаю в них, снял дома — работаю с телефона,
+    // v1.04 (слово юзера: «надел наушники — работаю в них, снял — работаю с телефона,
     // и не хочу лазить в настройки»): режим сам следует за гарнитурой. Наушники есть —
     // звук идёт в них; наушников нет — играем вслух, ничего не копим.
     var autoRoute = true
