@@ -1,99 +1,74 @@
-# Claudio Code — setting up your own relay (SETUP)
+# Claudio Code: setup details (SETUP)
 
-The detailed companion of the [Quick start](../README.md#quick-start). Follow the Quick start for
-the commands; this page explains what they do and what to check when something fails.
+Start with the [Quick start](../README.md#quick-start). This page explains what the installer does,
+how to use your own server instead, and what to check when something fails.
 
-There is no shared server: every user runs THEIR OWN bridge. Three parts:
+## What install.py does
 
-```
-Claude Code (your computer)                 your server (any VPS)        phone
-Stop hook voices the reply   ── HTTPS ──▶  relay.js (Node, port 8443) ◀── Claudio Code (APK)
-and posts the OGG to the relay             session queues, /utt, WSS      plays replies, sends voice
-```
-
-## 1. Server
-
-Needed: a Linux server with a public IP, Node.js 18+, `openssl`, `curl`. `pm2` keeps the relay
-running; `qrencode` draws the QR code.
-
-`install-relay.sh` (run it in a folder that also holds `relay.js`; the Quick start uses
-`~/voice_bridge`):
-
-- installs the only npm dependency, `ws`, if it is missing;
-- detects the public IPv4 (override: `IP=x.x.x.x`);
-- creates a self-signed certificate (`cert.pem`, `key.pem`) that names this IP, and a token in
-  `config.json`;
-- starts the relay (with pm2 if installed, otherwise with `nohup`) and checks that it answers;
-- prints the phone setup link and QR code, and the config line for the computer.
-
-Running it again keeps the existing token and port. To use another port, set it on the first run
-(`PORT=9000 bash install-relay.sh`) or edit `config.json` and rerun. Open that TCP port in the
-provider's firewall.
-
-If the server's IP changes, delete `cert.pem` and `key.pem`, rerun the script, scan the new QR
-code, update `url` on the computer and copy the new `cert.pem`.
-
-## 2. Computer with Claude Code
-
-Prerequisites: Python 3 with `edge-tts` (installed for the same interpreter the hook runs),
-`ffmpeg` and `curl` on PATH. On Windows use Git Bash; `python --version` must print a version
-(if it opens the Microsoft Store, Python is not on PATH).
-
-Files:
+It needs only Python 3.9+ and Claude Code, asks for no admin rights and writes only to `~/.claude` (pip also keeps its usual download cache):
 
 | Path | What it is |
 |---|---|
-| `~/.claude/voice/readback.py` | the Stop hook, from `desktop/` |
-| `~/.claude/voice/bridge/config.json` | relay address and token |
-| `~/.claude/voice/bridge/cert.pem` | copy of the server's `cert.pem` |
+| `~/.claude/voice/venv/` | private Python environment: speech engine, ffmpeg, Node.js if you have none |
+| `~/.claude/voice/relay/` | the relay: `relay.js`, its token, certificate and log |
+| `~/.claude/voice/bridge/config.json` | address and token for the hook and the skill, and the voice |
+| `~/.claude/voice/readback.py` | the hook that voices replies |
+| `~/.claude/voice/relay_up.py` | starts the relay when Claude Code starts; there is no system service |
 | `~/.claude/voice/ON` | empty file: voice is on. Delete it to switch the voice off |
-| `~/.claude/skills/voice-bridge/` | the skill, from `desktop/skill/voice-bridge` |
-| `~/.claude/voice/readback.log` | the hook's log |
+| `~/.claude/voice/readback.log` | every reply sent and every failure |
+| `~/.claude/skills/voice-bridge/` | the `/voice-bridge` skill |
 
-`config.json` (see `desktop/bridge-config.example.json`):
+It also adds two hooks (`Stop` and `SessionStart`) to `~/.claude/settings.json`. Your other settings
+stay as they are, and a copy of the old file is kept next to it.
 
-```json
-{ "url": "https://YOUR.SERVER.IP:8443", "token": "YOUR_TOKEN", "cacert": "cert.pem", "voice": "en-US-JennyNeural" }
-```
+Running it again is safe: the token and the certificate stay the same. Run it again after
+`git pull` to update, or when the computer's address changed (then scan the new second QR code).
 
-- `cacert` is a file name inside `~/.claude/voice/bridge/`. Without it `curl` rejects the
-  self-signed certificate and nothing reaches the phone.
-- `voice` is optional. Any edge-tts voice works (`edge-tts --list-voices`).
+Options:
 
-Stop hook in `~/.claude/settings.json` (`python3` on macOS and Linux). `"async": true` keeps the
-session from waiting while the reply is being voiced:
+- `--voice en-GB-SoniaNeural`: another voice, any edge-tts voice works;
+- `--lan`: use the Wi-Fi address even if Tailscale is running;
+- `--address IP`, `--port N`: set the address or the port by hand;
+- `--check`: is the phone connected?
+- `--uninstall`: remove the hooks and the skill, stop the relay.
 
-```json
-{
-  "hooks": {
-    "Stop": [
-      { "hooks": [ { "type": "command", "command": "python ~/.claude/voice/readback.py", "async": true } ] }
-    ]
-  }
-}
-```
-
-The hook only sends replies to the phone. To hear you, a session needs the inbox poller: type
+The hook only sends replies to the phone. To hear you, a session needs the listener: type
 `/voice-bridge` in each session you want to talk to.
 
-## 3. Phone
+## Your own server (optional)
 
-1. Install the APK.
-2. Scan the QR code from your server with the camera (or open the `claudio://setup?...` link) and
-   confirm the server — address, token and certificate fingerprint are set automatically.
-   Fallback: "paste from clipboard" on the first screen, or settings → "advanced" → "paste config
-   from clipboard", with the one line `address|token|pin` (or JSON).
-3. Tap the circle, say "hello", tap the circle again to send.
+Useful if you want one relay for several computers, or access from anywhere without Tailscale.
+Any small Linux server with a public IP will do.
+
+1. On the server (Node.js 18+ is required):
+   ```bash
+   sudo apt update && sudo apt install -y git curl openssl nodejs npm qrencode && sudo npm i -g pm2
+   git clone https://github.com/1nspectorCat/Claudio-Code
+   cp -r Claudio-Code/server ~/voice_bridge && cd ~/voice_bridge && bash install-relay.sh
+   ```
+   It prints a QR code and a line `https://IP:8443|token|pin`. Keep them private.
+2. Run `pm2 startup` and the command it prints, so the relay survives reboots. Open TCP port 8443
+   in the provider's firewall (and `sudo ufw allow 8443/tcp` if ufw is active).
+3. On each computer: `python install.py --server "https://IP:8443|token|pin"`, then scan the QR codes.
+
+To go back to the relay on the computer: `python install.py --local`.
+
+`install-relay.sh` keeps the token and port when run again. Another port:
+`PORT=9000 bash install-relay.sh`. If it cannot detect the IP: `IP=x.x.x.x bash install-relay.sh`.
+If the server's IP changes, delete `cert.pem` and `key.pem` and repeat steps 1 and 3.
 
 ## If something fails
 
-- **No reply audio on the phone.** Check that `~/.claude/voice/ON` exists, restart Claude Code after
-  editing `settings.json`, then read `readback.log`. `rc=60` means a certificate problem
-  (`cacert`), `rc=7` or `rc=28` means the address is wrong or the port is closed.
-- **Is the relay reachable?** On the computer:
-  `curl --cacert ~/.claude/voice/bridge/cert.pem "https://YOUR.SERVER.IP:8443/status?token=YOUR_TOKEN"`.
-- **Relay problems.** On the server: `pm2 logs voice-relay` (or `relay.out` without pm2).
-- **The phone says the channel is not listening.** Run `/voice-bridge` in that session again.
+- **The phone does not connect.** Run `python install.py --check`. The phone must be on the same
+  Wi-Fi, or signed in to the same Tailscale account. Guest and office Wi-Fi often block devices from
+  seeing each other: use Tailscale there. On Windows the firewall must allow Node.js.
+- **It worked and stopped after a restart of the router or in another place.** The computer got a
+  new address: run `python install.py` again and scan the new second QR code. With Tailscale the
+  address never changes.
+- **No sound on the phone.** Check that `~/.claude/voice/ON` exists, restart Claude Code, then read
+  `readback.log`.
+- **The phone says the channel is not listening.** Type `/voice-bridge` in that session again.
+- **The relay does not start.** See `~/.claude/voice/relay/relay.err`; on a server `pm2 logs voice-relay`.
 
 ## Whisper (optional, advanced)
 
@@ -138,5 +113,5 @@ openssl x509 -in cert.pem -outform DER | sha256sum | awk '{print $1}'   # this i
 node relay.js                                                           # or: pm2 start relay.js --name voice-relay
 ```
 
-The phone takes `https://YOUR.SERVER.IP:8443|TOKEN|PIN`; the computer takes the `config.json`
-shown in section 2. Port 8443 is only an example.
+The phone takes `https://YOUR.SERVER.IP:8443|TOKEN|PIN`; the computer takes the same
+line: `python install.py --server "..."`. Port 8443 is only an example.

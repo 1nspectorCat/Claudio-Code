@@ -113,11 +113,9 @@ echo "manual option — paste into the app as one line:"
 echo "  https://$IP:$PORT|$TOKEN|$PIN"
 echo
 echo "── computer setup ──────────────────────────────────────"
-echo "save this as ~/.claude/voice/bridge/config.json on the computer with Claude Code:"
+echo "on each computer with Claude Code, in the Claudio-Code folder:"
 echo
-echo "  {\"url\": \"https://$IP:$PORT\", \"token\": \"$TOKEN\", \"cacert\": \"cert.pem\"}"
-echo
-echo "and copy $DIR/cert.pem next to it (same folder)."
+echo "  python install.py --server \"https://$IP:$PORT|$TOKEN|$PIN\""
 echo
 echo "firewall: open TCP port $PORT in your cloud provider's panel"
 echo "  (and run: sudo ufw allow $PORT/tcp  if ufw is active)"

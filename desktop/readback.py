@@ -8,13 +8,8 @@ synthesizes speech (edge-tts), converts it to OGG/Opus (ffmpeg) and pushes it to
 YOUR relay, which hands it to the phone. Long answers are split into parts that
 the radio plays in order.
 
-Requirements: python 3, `pip install edge-tts`, ffmpeg and curl on PATH.
-
-Config: ~/.claude/voice/bridge/config.json
-  { "url": "https://<your-server>:8443",
-    "token": "<the token printed by install-relay.sh>",
-    "cacert": "cert.pem",          # copy it from the server, same folder
-    "voice": "en-US-JennyNeural" }  # any edge-tts voice, e.g. ru-RU-DmitryNeural
+Installed and configured by install.py. Config: ~/.claude/voice/bridge/config.json
+("voice" is any edge-tts voice, for example en-US-JennyNeural).
 
 Toggle: presence of ~/.claude/voice/ON   (delete the file = voice off)
 Log:    ~/.claude/voice/readback.log     (every refusal is written here)
@@ -134,46 +129,53 @@ async def synth(text, mp3_path, voice):
 # ── the finished OGG goes to your relay, which hands it to the phone ──────────
 BRIDGE_CFG = os.path.join(DIR, "bridge", "config.json")
 def bridge_push(ogg, sid, proj, part_text, part_i, parts_n, msgid="", ctx=""):
+    import base64, ssl, urllib.error, urllib.parse, urllib.request
+    b64 = lambda v: base64.urlsafe_b64encode((v or "").encode("utf-8")).decode("ascii")
     try:
-        bc = json.load(open(BRIDGE_CFG, encoding="utf-8"))
-        import base64, urllib.parse
-        t = base64.urlsafe_b64encode(part_text.encode("utf-8")).decode("ascii")
-        pj = base64.urlsafe_b64encode((proj or "").encode("utf-8")).decode("ascii")
-        cx = base64.urlsafe_b64encode((ctx or "").encode("utf-8")).decode("ascii")
-        base = bc.get("url") or ("http://127.0.0.1:%s" % bc.get("port", 8767))
-        url = ("%s/hook?token=%s&session=%s&part=%d&parts=%d&projb=%s&text=%s&msgid=%s&ctx=%s"
-               % (base, bc["token"], urllib.parse.quote(sid or ""),
-                  part_i, parts_n, pj, t, urllib.parse.quote(str(msgid)), cx))
-        cmd = ["curl", "-s", "-m", "5"]
-        if bc.get("cacert"):
-            cmd += ["--cacert", os.path.join(DIR, "bridge", bc["cacert"])]
-        cmd += ["-X", "POST", "--data-binary", "@%s" % ogg, url]
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=8)
-        if r.returncode != 0:
-            # Silence here used to be the worst failure mode: the answer simply never
-            # arrived and nothing said why. curl 60 = TLS check failed, which on a
-            # self-signed relay means the cacert is missing or points at the wrong file.
-            hint = ""
-            if r.returncode == 60:
-                hint = (" — TLS check failed: copy cert.pem from the server into "
-                        "~/.claude/voice/bridge/ and set \"cacert\": \"cert.pem\"")
-            elif r.returncode == 7 or r.returncode == 28:
-                hint = " — relay unreachable: wrong url, or port closed in the server firewall"
-            log("bridge push failed rc=%d%s | %s" % (r.returncode, hint,
-                                                     (r.stderr or b"").decode("utf-8", "ignore").strip()[:160]))
-            return False
-        return True
+        bc = json.load(open(BRIDGE_CFG, encoding="utf-8-sig"))
+        url = bc["url"] + "/hook?" + urllib.parse.urlencode({
+            "token": bc["token"], "session": sid or "", "part": part_i, "parts": parts_n,
+            "projb": b64(proj), "text": b64(part_text), "msgid": msgid, "ctx": b64(ctx)})
+        tls = ssl.create_default_context(
+            cafile=os.path.join(DIR, "bridge", bc["cacert"]) if bc.get("cacert") else None)
+        data = open(ogg, "rb").read()
     except Exception as e:
         log("bridge push fail: %s" % e)
+        return False
+    for attempt in (1, 2):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, method="POST"),
+                                        timeout=15, context=tls):
+                return True     # any refusal of the relay (4xx/5xx) raises HTTPError
+        except urllib.error.HTTPError as e:
+            log("relay refused part %d/%d: http %d" % (part_i, parts_n, e.code))
+            return False
+        except Exception as e:
+            # Silence here used to be the worst failure mode: the answer simply never
+            # arrived and nothing said why.
+            reason = getattr(e, "reason", e)
+            hint = " (wrong address, or the port is closed in the server firewall)"
+            if isinstance(reason, ssl.SSLError):
+                hint = " (certificate problem: run install.py again)"
+            log("bridge push failed, attempt %d%s: %s" % (attempt, hint, reason))
+            # Only a refused connection is safe to repeat: after a timeout the relay may
+            # already have the part, and the phone would play it twice.
+            if not isinstance(reason, ConnectionRefusedError):
+                return False
+            try:
+                import relay_up
+                relay_up.ensure()       # the relay on this computer may just be asleep
+            except Exception as e2:
+                log("relay start failed: %s" % e2)
     return False
 
 def main():
     if not os.path.exists(TOGGLE):
         return
     if not os.path.exists(BRIDGE_CFG):
-        log("no relay config: create %s (see README)" % BRIDGE_CFG); return
+        log("no relay config: %s is missing, run install.py" % BRIDGE_CFG); return
     try:
-        cfg = json.load(open(BRIDGE_CFG, encoding="utf-8"))
+        cfg = json.load(open(BRIDGE_CFG, encoding="utf-8-sig"))
     except Exception:
         log("bad relay config: %s is not valid JSON" % BRIDGE_CFG); return
     if not cfg.get("url") or not cfg.get("token"):
@@ -182,7 +184,7 @@ def main():
         log("warning: no \"cacert\" in relay config — a self-signed relay will reject the push")
     voice = cfg.get("voice") or DEFAULT_VOICE
 
-    raw = sys.stdin.read()
+    raw = sys.stdin.buffer.read().decode("utf-8")
     try:
         payload = json.loads(raw)
     except Exception:
@@ -346,7 +348,7 @@ def main():
                     % (SYNTH_RETRIES, part_i, len(parts)))
                 continue
             r = subprocess.run(
-                ["ffmpeg", "-y", "-i", mp3, "-c:a", "libopus", "-b:a", "32k", ogg],
+                [cfg.get("ffmpeg") or "ffmpeg", "-y", "-i", mp3, "-c:a", "libopus", "-b:a", "32k", ogg],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if r.returncode != 0 or not os.path.exists(ogg) or os.path.getsize(ogg) == 0:
                 log("ffmpeg failed (rc=%d) — is ffmpeg on PATH?" % r.returncode)

@@ -105,8 +105,8 @@ A few plain-language switches: headphones only, name the channel before a reply,
 send on silence. Below them, "advanced" (relay address, whisper, hands-free mode, recording
 source, catch-up) and "debug" (log).
 
-First start: three steps and a setup link — the install script on your server prints a QR
-code, the phone scans it, and the config sets itself up.
+First start: the installer on your computer opens a page with a QR code, the phone scans it, and
+the config sets itself up.
 
 ## If something is wrong
 

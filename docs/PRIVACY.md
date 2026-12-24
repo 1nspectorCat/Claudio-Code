@@ -1,9 +1,10 @@
 # Privacy Policy — Claudio Code
 
-*Last updated: 2026-12-23*
+*Last updated: 2026-12-24*
 
 Claudio Code is a self-hosted voice walkie-talkie for AI coding sessions. The app's
-own network connections go to a relay server that you install and operate yourself.
+own network connections go to a relay that you install and run yourself, on your own
+computer or on your own server.
 Speech services around it involve third parties, described below.
 
 ## What the app records
@@ -32,8 +33,8 @@ receives your audio, your text, your token, or any telemetry.
 
 ## Where your data lives
 
-- Reply audio, dictation and their text: kept on **your** relay server and in the app
-  on your phone.
+- Reply audio, dictation and their text: kept on **your** relay (your computer, or your
+  server if you chose one) and in the app on your phone.
 - Settings (relay address, access token, certificate fingerprint): stored
   locally on the device in app-private storage, excluded from cloud backup
   (`allowBackup=false`).
