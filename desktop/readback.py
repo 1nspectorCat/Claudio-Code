@@ -9,7 +9,7 @@ YOUR relay, which hands it to the phone. Long answers are split into parts that
 the radio plays in order.
 
 Installed and configured by install.py. Config: ~/.claude/voice/bridge/config.json
-("voice" is any edge-tts voice, for example en-US-JennyNeural).
+("voice" is any edge-tts voice, for example en-US-EmmaMultilingualNeural).
 
 Toggle: presence of ~/.claude/voice/ON   (delete the file = voice off)
 Log:    ~/.claude/voice/readback.log     (every refusal is written here)
@@ -26,7 +26,7 @@ TOGGLE = os.path.join(DIR, "ON")
 LOG = os.path.join(DIR, "readback.log")
 LOCK = os.path.join(DIR, "readback.lock")
 LASTSENT = os.path.join(DIR, "last_sent.txt")
-DEFAULT_VOICE = "en-US-JennyNeural"
+DEFAULT_VOICE = "en-US-EmmaMultilingualNeural"   # reads other languages too
 # edge-tts times out often enough that one attempt loses parts of an answer, and a
 # listener who gets part 2 without part 1 has no way to notice. Smaller chunks
 # synthesize faster (fewer timeouts), the timeout is generous, retries are many.

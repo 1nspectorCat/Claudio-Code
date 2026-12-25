@@ -14,7 +14,7 @@ It writes only to ~/.claude: voice/, skills/voice-bridge/ and two hooks in setti
 (a copy of the old file is kept next to it). No admin rights. Safe to run again: the
 token and the certificate stay the same, so the phone stays connected.
 """
-import argparse, base64, hashlib, io, ipaddress, json, os, secrets, shutil, signal, socket
+import argparse, base64, hashlib, io, ipaddress, json, os, re, secrets, shutil, signal, socket
 import ssl, subprocess, sys, tarfile, time, urllib.parse, urllib.request, webbrowser
 
 SRC = os.path.dirname(os.path.abspath(__file__))
@@ -232,25 +232,29 @@ def stop_relay():
     """Stops the relay relay_up.py started, found by its path: relay.pid can be cut short by a crash or a full disk."""
     pid_file = os.path.join(RELAY, "relay.pid")
     if not os.path.exists(pid_file):
-        return
+        return True
     if WIN:
         rows = out(["powershell", "-NoProfile", "-Command",
-                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-                    "ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }"], 30)
+                    "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
+                    "ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }; 'end'"], 30)
     else:
         rows = out(["ps", "-axww", "-o", "pid=,command="])
+    if not rows:        # the list itself failed, an empty one still has a line
+        print("Could not list the running programs: the relay may still be running.")
+        return False
     for row in rows.splitlines():
         pid, _, cmd = row.strip().partition(" ")
         program, path, _ = cmd.partition(os.path.join(RELAY, "relay.js"))
-        if path and "node" in program:
+        if path and re.search(r'node(js)?(\.exe)?"?\s+"?$', program, re.I):   # the program itself, not an argument of another one
             os.kill(int(pid), signal.SIGTERM)
             time.sleep(1)
     os.remove(pid_file)
+    return True
 
 def hold_relay():
     """Stops the relay; the marker keeps armed listeners and hooks from starting it again."""
     open(os.path.join(RELAY, "stopped"), "w").close()
-    stop_relay()
+    return stop_relay()
 
 def release_relay():
     marker = os.path.join(RELAY, "stopped")
@@ -292,10 +296,9 @@ def phone_page(url, token, pin, net, browser):
 def uninstall():
     old = load_settings()
     save_settings(old, with_hooks(old, False))
-    if os.path.isdir(RELAY):
-        hold_relay()
+    stopped = hold_relay() if os.path.isdir(RELAY) else True
     shutil.rmtree(SKILL, ignore_errors=True)
-    print("Hooks and skill removed, relay stopped. Restart Claude Code.")
+    print("Hooks and skill removed%s. Restart Claude Code." % (", relay stopped" if stopped else ""))
     print("Settings, token and logs are left in %s: delete that folder if you do not need them." % VOICE)
 
 def check(wait=0):
@@ -352,7 +355,7 @@ def install(a):
     if not ffmpeg:
         die("ffmpeg is not available for this system")
 
-    cfg = {"cacert": "cert.pem", "voice": a.voice or old.get("voice") or "en-US-JennyNeural", "ffmpeg": ffmpeg}
+    cfg = {"cacert": "cert.pem", "voice": a.voice or old.get("voice") or "en-US-EmmaMultilingualNeural", "ffmpeg": ffmpeg}
     cert = os.path.join(BRIDGE, "cert.pem")
     if a.server:
         try:

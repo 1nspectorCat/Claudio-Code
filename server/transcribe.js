@@ -328,7 +328,7 @@ function newState(utt) {
   const meta = readMeta(utt);
   const st = {
     session: meta.session || '', appV: meta.v || 0, orphan: !!meta.orphan, noSil: !!meta.nosil,
-    text: '', parts: new Map(), keepSeq: -1, doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
+    text: '', parts: new Map(), empties: new Map(), keepSeq: -1, erasedTo: -1, doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
     finalSeq: -1, finalDeadline: 0, finalReady: false, finalWhy: '',
     finishedAt: 0, gapLogged: false,
   };
@@ -340,8 +340,15 @@ function newState(utt) {
 // a "cancel" said last must stay last even when an earlier piece comes after it.
 const spoken = (st, before = Infinity) => [...st.parts].filter(([seq]) => seq < before).sort((a, b) => a[0] - b[0]).map(p => p[1]).join(' ');
 
+// Milliseconds without words since the last words said, whatever order the pieces arrived in.
+function trailingSilence(st) {
+  const last = Math.max(-1, ...st.parts.keys());
+  return [...st.empties].reduce((ms, [seq, v]) => seq > last ? ms + v : ms, 0);
+}
+
 function missingSeq(st, last) {
-  for (let i = 0; i < last; i++) if (!st.doneSeqs.has(i)) return i;
+  // An orphan starts in the middle of the numbering: nothing before its first piece is awaited.
+  for (let i = Math.max(st.erasedTo + 1, st.orphan ? Math.min(...st.doneSeqs) : 0); i < last; i++) if (!st.doneSeqs.has(i)) return i;
   return -1;
 }
 
@@ -398,7 +405,7 @@ async function finalize(utt, st, why, sleep) {
   // An orphan starts in the middle of the numbering, and pieces of the message before it are not missing.
   const before = (st.orphan && (done.get(utt.slice(0, -1)) || {}).seqs) || new Set();
   let gap = st.lost;
-  for (let i = st.orphan ? Math.min(...st.doneSeqs) : 0; i < Math.max(-1, ...st.doneSeqs); i++) if (!st.doneSeqs.has(i) && !before.has(i)) gap = true;
+  for (let i = Math.max(st.erasedTo + 1, st.orphan ? Math.min(...st.doneSeqs) : 0); i < Math.max(-1, ...st.doneSeqs); i++) if (!st.doneSeqs.has(i) && !before.has(i)) gap = true;
   if (text && gap) text = '(part of this dictation was lost on the way) ' + text;
   log(`utt ${utt} FINAL (${why}): "${text.slice(0, 80)}"`);
   // v1.42: причина финала едет в телефон — в журнале видно, ПОЧЕМУ сервер закрыл сообщение
@@ -451,8 +458,13 @@ function cleanup(utt, keep) {
 // to be deleted (or delivered as a 10-min ghost). Re-home it into a follow-up
 // utterance instead; the short orphan flush delivers it within ~30s.
 function rehomeStraggler(utt, f, seq, info) {
-  const rid = `${utt}r`;
-  if (done.has(rid)) {
+  // Every finished message is followed by one more: `r`, `rr`... A piece that was already read there is a repeat.
+  let rid = `${utt}r`, repeat = false;
+  while (done.has(rid) && !repeat) {
+    const d = done.get(rid);
+    if (d.cancelled || (d.seqs && d.seqs.has(seq))) repeat = true; else rid += 'r';
+  }
+  if (repeat) {
     try { fs.unlinkSync(path.join(UTT_DIR, f)); } catch (_) {}
     try { fs.unlinkSync(cutMark(utt, seq)); } catch (_) {}
     return;
@@ -468,7 +480,7 @@ function rehomeStraggler(utt, f, seq, info) {
     log(`rehome err ${f}: ${e.message}`);
     try { fs.unlinkSync(path.join(UTT_DIR, f)); } catch (_) {}
     try { fs.unlinkSync(cutMark(utt, seq)); } catch (_) {}
-    try { fs.unlinkSync(cutMark(`${utt}r`, seq)); } catch (_) {}
+    try { fs.unlinkSync(cutMark(rid, seq)); } catch (_) {}
   }
 }
 
@@ -488,7 +500,7 @@ async function tick() {
         const utt = f.slice(0, -7);
         log(`utt ${utt}: cancel`);
         // The tail that was already moved to a follow-up message (`r`) is cancelled with it.
-        for (const u of [utt, `${utt}r`]) {
+        for (const u of [utt, `${utt}r`, `${utt}rr`]) {
           if (done.has(u)) done.get(u).cancelled = true;
           else if (u === utt || state.has(u)) markDone(u, state.get(u), true);
           cleanup(u);
@@ -539,7 +551,7 @@ async function tick() {
           const clean = stripNoise(raw);
           const junk = clean && st.sendPend && seq > st.sendPend.seq && isJunk(clean);
           if (junk) log(`utt ${utt} seg ${seq}: "${clean}" после отложенного "${st.sendPend.word}" — шум, не речь`);
-          const text = junk ? '' : clean;
+          const text = junk || seq < st.erasedTo ? '' : clean;
           segText = text;
           // 27.09: two long dictations came back empty in every segment and the audio was deleted — nothing to check.
           //   An empty segment now keeps its audio (last 40) and logs its loudness: silence from the phone vs a deaf engine.
@@ -555,8 +567,11 @@ async function tick() {
               log(`utt ${utt} seg ${seq}: EMPTY — loudness mean ${mean} dB, max ${max} dB, engine raw ${JSON.stringify(String(raw).slice(0, 60))}; kept empty_keep/${utt}_${seq}.wav`);
             } catch (e) { log(`utt ${utt} seg ${seq}: empty-keep failed ${e.message}`); }
           }
-          if (text) { st.parts.set(seq, text); st.text = spoken(st); st.emptyMs = 0; st.warned = false; }
-          else st.emptyMs += (size / 32000) * 1000;   // сек звука без слов -> мс
+          if (text) { st.parts.set(seq, text); st.text = spoken(st); st.warned = false; }
+          else st.empties.set(seq, (size / 32000) * 1000);   // сек звука без слов -> мс
+          st.emptyMs = trailingSilence(st);
+          // The piece the silence was waiting for has words: it was not silence, the dictation goes on.
+          if (text && !fin && st.finalSeen && st.endWhy === 'silence') { st.finalSeen = false; st.finalSeq = -1; st.endWhy = ''; st.gapLogged = false; }
           log(`utt ${utt} seg ${seq}: ${(size / 32000).toFixed(1)}s audio -> ${Date.now() - t0}ms, "${text.slice(0, 60)}"`);
         }
         try { fs.unlinkSync(full); } catch (_) {}
@@ -578,6 +593,17 @@ async function tick() {
           }
           continue;
         }
+        // A late piece only fills the gap: what was said after it has already been judged.
+        if ([...st.parts.keys()].some(k => k > seq)) {
+          const sleep = st.appV >= 54 && [spoken(st, seq + 1), segText].some(t => (parseCmd(t) || {}).cmd === 'sleep');
+          // A command said on its own takes back what was said before it, not what was said after.
+          if (sleep || (st.appV >= 36 && !/\s/.test(segText) && tailCancel(segText))) {
+            log(`utt ${utt} seg ${seq}: late "${segText}" — erases the speech before it only`);
+            for (const k of [...st.parts.keys()]) if (k <= seq) st.parts.delete(k);
+            st.text = spoken(st); st.erasedTo = Math.max(st.erasedTo, seq);
+          } else if (cut && stripSendWord(spoken(st, seq + 1)).hit) st.keepSeq = Math.max(st.keepSeq, seq + 1);   // half a word, not a send word
+          continue;
+        }
         // voice cancel arrived mid-stream (v36+ apps only: older apps can't
         // hear utt_cancelled and would silently lose everything after it)
         if (st.appV >= 36 && tailCancel(st.text)) { await finalize(utt, st, 'cancelled'); continue; }
@@ -595,8 +621,7 @@ async function tick() {
             continue;
           }
         }
-        // A late piece only fills the gap: what was said after it has already been judged.
-        if (st.finalSeen || [...st.parts.keys()].some(k => k > seq)) continue;
+        if (st.finalSeen) continue;
         // send-word arrived mid-stream: finalize as soon as every seq is here
         // v1.42: на сегменте, обрезанном посреди речи, — только после следующего (sendDecision)
         const sd = sendDecision(st.sendPend, st.text, segText, cut, seq, Date.now());
@@ -633,8 +658,9 @@ async function tick() {
           relayPost('/uttwarn', { utt, session_id: st.session });
         }
         if (!st.noSil && st.text && st.emptyMs >= 20000) {
-          if (missingSeq(st, seq) < 0) await finalize(utt, st, 'silence');
-          else { st.endWhy = 'silence'; st.finalSeen = true; st.finalSeq = seq; st.finalDeadline = Date.now() + 15000; }
+          const last = Math.max(...st.doneSeqs);
+          if (missingSeq(st, last) < 0) await finalize(utt, st, 'silence');
+          else { st.endWhy = 'silence'; st.finalSeen = true; st.finalSeq = last; st.finalDeadline = Date.now() + 15000; }
           continue;
         }
       } catch (e) {

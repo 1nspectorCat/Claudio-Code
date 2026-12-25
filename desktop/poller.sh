@@ -19,10 +19,10 @@ VOICE_DIR="${VOICE_DIR:-$HOME/.claude/voice}"
 CFG="$VOICE_DIR/bridge/config.json"
 [ -f "$CFG" ] || { echo "no relay config at $CFG (see README)"; exit 1; }
 
-URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$CFG','utf8')).url||'')" 2>/dev/null \
-      || python3 -c "import json;print(json.load(open('$CFG'))['url'])")
-TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$CFG','utf8')).token||'')" 2>/dev/null \
-      || python3 -c "import json;print(json.load(open('$CFG'))['token'])")
+URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).url||'')" "$CFG" 2>/dev/null \
+      || python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['url'])" "$CFG")
+TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token||'')" "$CFG" 2>/dev/null \
+      || python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['token'])" "$CFG")
 CACERT="$VOICE_DIR/bridge/cert.pem"
 CA=()
 [ -f "$CACERT" ] && CA=(--cacert "$CACERT")
