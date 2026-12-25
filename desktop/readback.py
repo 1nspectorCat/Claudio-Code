@@ -143,7 +143,9 @@ def chunk(s, size):
         if len(buf) + len(para) + 2 > size and buf:
             out.append(buf.strip()); buf = ""
         if len(para) > size:
-            for sent in re.split(r"(?<=[.!?])\s+", para):
+            sents = re.split(r"(?<=[.!?])\s+", para)
+            # a sentence longer than a part is cut too, at a space when it has one: the relay refuses longer text
+            for sent in [p for s1 in sents for p in re.findall(r"\S.{0,%d}(?=\s|$)|\S.{0,%d}" % (size - 1, size - 1), s1, re.S)]:
                 if len(buf) + len(sent) + 1 > size and buf:
                     out.append(buf.strip()); buf = ""
                 buf += ((" " if buf else "") + sent)

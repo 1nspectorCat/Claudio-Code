@@ -68,8 +68,12 @@ const settle = (sid, msgs) => {
   if (!keys.length) return;
   keys.forEach(take); // a queue restored from disk is not in `taken` yet
   done = done.concat(keys).slice(-500);
+  saveDone(10);
+};
+// On Windows an antivirus can hold the file for a moment: try again, or a restart would forget the delivery.
+const saveDone = tries => {
   try { fs.writeFileSync(DONE_STATE + '.tmp', JSON.stringify(done), { mode: 0o600 }); fs.renameSync(DONE_STATE + '.tmp', DONE_STATE); }
-  catch (e) { log(`delivered ids not saved: ${e.message}`); }
+  catch (e) { if (tries > 0) setTimeout(saveDone, 300, tries - 1); else log(`delivered ids not saved: ${e.message}`); }
 };
 
 // Only the relay writes these tags: inside a message they would pass for another line of the owner.

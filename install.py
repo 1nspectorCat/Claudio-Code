@@ -234,7 +234,11 @@ def stop_relay():
     if not os.path.exists(pid_file):
         return
     with open(pid_file) as f:
-        pid = int(f.read())
+        pid = f.read().strip()
+    if not pid.isdigit():       # cut short by a crash or a full disk
+        os.remove(pid_file)
+        return
+    pid = int(pid)
     if WIN:
         cmd = out(["powershell", "-NoProfile", "-Command",
                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % pid], 30)

@@ -346,7 +346,7 @@ function transcribe(wav) {
     return out.replace(/\s+/g, ' ').trim();
   } catch (e) {
     log(`whisper err on ${path.basename(wav)}: ${e.message}`);
-    return '';
+    return null;   // not silence: the speech in this segment is lost
   }
 }
 
@@ -385,6 +385,10 @@ async function finalize(utt, st, why, sleep) {
       text = '';
     }
   }
+  // A segment that never arrived (or that the engine failed on) must not be silent: the session acts on this text.
+  // An orphan starts in the middle of the numbering, so its first segments are not missing.
+  const last = Math.max(-1, ...st.doneSeqs);
+  if (text && (st.lost || (!st.orphan && st.doneSeqs.size <= last))) text = '(part of this dictation was lost on the way) ' + text;
   log(`utt ${utt} FINAL (${why}): "${text.slice(0, 80)}"`);
   // v1.42: причина финала едет в телефон — в журнале видно, ПОЧЕМУ сервер закрыл сообщение
   st.payload = {
@@ -519,7 +523,8 @@ async function tick() {
         let segText = '';
         if (size > 100) {
           const t0 = Date.now();
-          const raw = transcribe(full);
+          const heard = transcribe(full), raw = heard || '';
+          if (heard === null) st.lost = true;
           const clean = stripNoise(raw);
           const junk = clean && st.sendPend && seq > st.sendPend.seq && isJunk(clean);
           if (junk) log(`utt ${utt} seg ${seq}: "${clean}" после отложенного "${st.sendPend.word}" — шум, не речь`);
@@ -634,11 +639,12 @@ async function tick() {
       if (st.finishedAt || st.finalReady || !st.finalSeen) continue;
       let missing = -1;
       for (let i = 0; i < st.finalSeq; i++) if (!st.doneSeqs.has(i)) { missing = i; break; }
+      const why = st.appV >= 36 && tailCancel(st.text) ? 'cancelled' : 'final';
       if (missing < 0) {
-        await finalize(utt, st, st.appV >= 36 && tailCancel(st.text) ? 'cancelled' : 'final', st.sleepCmd);
+        await finalize(utt, st, why, st.sleepCmd);
       } else if (Date.now() > st.finalDeadline) {
         log(`utt ${utt}: seq ${missing} never arrived — finalizing with a gap`);
-        await finalize(utt, st, 'final', st.sleepCmd);
+        await finalize(utt, st, why, st.sleepCmd);
       } else if (!st.gapLogged) {
         st.gapLogged = true;
         log(`utt ${utt}: waiting for seq ${missing} before finalize`);
