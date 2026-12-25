@@ -229,24 +229,22 @@ def status(cfg, pem=None):
         return json.load(r)
 
 def stop_relay():
-    """Stops the relay relay_up.py started; a pid now used by another program is left alone."""
+    """Stops the relay relay_up.py started, found by its path: relay.pid can be cut short by a crash or a full disk."""
     pid_file = os.path.join(RELAY, "relay.pid")
     if not os.path.exists(pid_file):
         return
-    with open(pid_file) as f:
-        pid = f.read().strip()
-    if not pid.isdigit():       # cut short by a crash or a full disk
-        os.remove(pid_file)
-        return
-    pid = int(pid)
     if WIN:
-        cmd = out(["powershell", "-NoProfile", "-Command",
-                   "[Console]::OutputEncoding=[Text.Encoding]::UTF8;(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % pid], 30)
+        rows = out(["powershell", "-NoProfile", "-Command",
+                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
+                    "ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }"], 30)
     else:
-        cmd = out(["ps", "-o", "command=", "-p", str(pid)])
-    if os.path.join(RELAY, "relay.js") in cmd:
-        os.kill(pid, signal.SIGTERM)
-        time.sleep(1)
+        rows = out(["ps", "-axww", "-o", "pid=,command="])
+    for row in rows.splitlines():
+        pid, _, cmd = row.strip().partition(" ")
+        program, path, _ = cmd.partition(os.path.join(RELAY, "relay.js"))
+        if path and "node" in program:
+            os.kill(int(pid), signal.SIGTERM)
+            time.sleep(1)
     os.remove(pid_file)
 
 def hold_relay():

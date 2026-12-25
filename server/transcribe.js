@@ -328,12 +328,21 @@ function newState(utt) {
   const meta = readMeta(utt);
   const st = {
     session: meta.session || '', appV: meta.v || 0, orphan: !!meta.orphan, noSil: !!meta.nosil,
-    text: '', doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
+    text: '', parts: new Map(), keepSeq: -1, doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
     finalSeq: -1, finalDeadline: 0, finalReady: false, finalWhy: '',
     finishedAt: 0, gapLogged: false,
   };
   state.set(utt, st);
   return st;
+}
+
+// Segments can arrive out of order, but the text is always read in the order it was spoken:
+// a "cancel" said last must stay last even when an earlier piece comes after it.
+const spoken = (st, before = Infinity) => [...st.parts].filter(([seq]) => seq < before).sort((a, b) => a[0] - b[0]).map(p => p[1]).join(' ');
+
+function missingSeq(st, last) {
+  for (let i = 0; i < last; i++) if (!st.doneSeqs.has(i)) return i;
+  return -1;
 }
 
 function transcribe(wav) {
@@ -361,7 +370,7 @@ async function finalize(utt, st, why, sleep) {
   if (text) {
     const r = stripSendWord(text);
     // v1.42: отвергнутый обрубок («Отправляе» + «сейчас») — часть речи, не срезать
-    if (r.hit && r.text.length >= (st.keepLen || 0)) {
+    if (r.hit && r.text.length >= spoken(st, st.keepSeq).length) {
       log(`utt ${utt}: срезано стоп-слово "${r.word}"`);
       text = r.text;
     }
@@ -386,9 +395,11 @@ async function finalize(utt, st, why, sleep) {
     }
   }
   // A segment that never arrived (or that the engine failed on) must not be silent: the session acts on this text.
-  // An orphan starts in the middle of the numbering, so its first segments are not missing.
-  const last = Math.max(-1, ...st.doneSeqs);
-  if (text && (st.lost || (!st.orphan && st.doneSeqs.size <= last))) text = '(part of this dictation was lost on the way) ' + text;
+  // An orphan starts in the middle of the numbering, and pieces of the message before it are not missing.
+  const before = (st.orphan && (done.get(utt.slice(0, -1)) || {}).seqs) || new Set();
+  let gap = st.lost;
+  for (let i = st.orphan ? Math.min(...st.doneSeqs) : 0; i < Math.max(-1, ...st.doneSeqs); i++) if (!st.doneSeqs.has(i) && !before.has(i)) gap = true;
+  if (text && gap) text = '(part of this dictation was lost on the way) ' + text;
   log(`utt ${utt} FINAL (${why}): "${text.slice(0, 80)}"`);
   // v1.42: причина финала едет в телефон — в журнале видно, ПОЧЕМУ сервер закрыл сообщение
   st.payload = {
@@ -544,7 +555,7 @@ async function tick() {
               log(`utt ${utt} seg ${seq}: EMPTY — loudness mean ${mean} dB, max ${max} dB, engine raw ${JSON.stringify(String(raw).slice(0, 60))}; kept empty_keep/${utt}_${seq}.wav`);
             } catch (e) { log(`utt ${utt} seg ${seq}: empty-keep failed ${e.message}`); }
           }
-          if (text) { st.text = (st.text + ' ' + text).trim(); st.emptyMs = 0; st.warned = false; }
+          if (text) { st.parts.set(seq, text); st.text = spoken(st); st.emptyMs = 0; st.warned = false; }
           else st.emptyMs += (size / 32000) * 1000;   // сек звука без слов -> мс
           log(`utt ${utt} seg ${seq}: ${(size / 32000).toFixed(1)}s audio -> ${Date.now() - t0}ms, "${text.slice(0, 60)}"`);
         }
@@ -561,7 +572,7 @@ async function tick() {
           if (st.sendPend) {
             if (segText) {
               log(`utt ${utt}: после "${st.sendPend.word}" речь продолжилась — не команда`);
-              st.keepLen = st.text.length - segText.length - 1;
+              st.keepSeq = seq;
             } else st.sendWord = st.sendPend.word;
             st.sendPend = null;
           }
@@ -584,6 +595,8 @@ async function tick() {
             continue;
           }
         }
+        // A late piece only fills the gap: what was said after it has already been judged.
+        if (st.finalSeen || [...st.parts.keys()].some(k => k > seq)) continue;
         // send-word arrived mid-stream: finalize as soon as every seq is here
         // v1.42: на сегменте, обрезанном посреди речи, — только после следующего (sendDecision)
         const sd = sendDecision(st.sendPend, st.text, segText, cut, seq, Date.now());
@@ -592,15 +605,13 @@ async function tick() {
         if (sd.pend && sd.pend !== st.sendPend) relayPost('/uttcut', { utt, session_id: st.session });
         st.sendPend = sd.pend;
         // текст до отвергнутого обрубка включительно finalize не срезает как стоп-слово
-        if (sd.rejected) st.keepLen = st.text.length - segText.length - 1;
+        if (sd.rejected) st.keepSeq = seq;
         if (sd.note) log(`utt ${utt}: ${sd.note}`);
         if (sd.word) {
           const word = sd.word;
           log(`utt ${utt}: стоп-слово распознано как "${word}" — финализирую`);
           st.sendWord = word;
-          let gap = false;
-          for (let i = 0; i < seq; i++) if (!st.doneSeqs.has(i)) { gap = true; break; }
-          if (!gap) await finalize(utt, st, 'send-word');
+          if (missingSeq(st, seq) < 0) await finalize(utt, st, 'send-word');
           else { st.finalSeen = true; st.finalSeq = seq; st.finalDeadline = Date.now() + 15000; }
           continue;
         }
@@ -621,7 +632,11 @@ async function tick() {
           log(`utt ${utt}: 12с без слов — предупреждаю телефон`);
           relayPost('/uttwarn', { utt, session_id: st.session });
         }
-        if (!st.noSil && st.text && st.emptyMs >= 20000) { await finalize(utt, st, 'silence'); continue; }
+        if (!st.noSil && st.text && st.emptyMs >= 20000) {
+          if (missingSeq(st, seq) < 0) await finalize(utt, st, 'silence');
+          else { st.endWhy = 'silence'; st.finalSeen = true; st.finalSeq = seq; st.finalDeadline = Date.now() + 15000; }
+          continue;
+        }
       } catch (e) {
         log(`file err ${f}: ${e.message}`);
       }
@@ -637,9 +652,8 @@ async function tick() {
     // finals: ship once every seq up to finalSeq has been seen (or the wait expires)
     for (const [utt, st] of state) {
       if (st.finishedAt || st.finalReady || !st.finalSeen) continue;
-      let missing = -1;
-      for (let i = 0; i < st.finalSeq; i++) if (!st.doneSeqs.has(i)) { missing = i; break; }
-      const why = st.appV >= 36 && tailCancel(st.text) ? 'cancelled' : 'final';
+      const missing = missingSeq(st, st.finalSeq);
+      const why = st.appV >= 36 && tailCancel(st.text) ? 'cancelled' : st.endWhy || 'final';
       if (missing < 0) {
         await finalize(utt, st, why, st.sleepCmd);
       } else if (Date.now() > st.finalDeadline) {
