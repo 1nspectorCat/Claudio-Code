@@ -54,11 +54,11 @@ const state = new Map();
 // stragglers: utt -> { session, at, cancelled, appV, seqs }
 const done = new Map();
 const doneOrder = [];
-function markDone(utt, st, cancelled) {
+function markDone(utt, st, cancelled, erased = -1) {
   if (done.has(utt)) return;
   // seqs (v1.42): уже прочитанные сегменты — их повтор (ретрай телефона) не станет новым сообщением
   done.set(utt, { session: st ? st.session : '', at: Date.now(), cancelled: !!cancelled, appV: st ? st.appV : 0,
-    seqs: st ? new Set(st.doneSeqs) : new Set() });
+    seqs: st ? new Set(st.doneSeqs) : new Set(), erased });
   doneOrder.push(utt);
   while (doneOrder.length > 200) done.delete(doneOrder.shift());
 }
@@ -328,7 +328,7 @@ function newState(utt) {
   const meta = readMeta(utt);
   const st = {
     session: meta.session || '', appV: meta.v || 0, orphan: !!meta.orphan, noSil: !!meta.nosil,
-    text: '', parts: new Map(), empties: new Map(), keepSeq: -1, erasedTo: -1, failed: new Set(), cancelPend: null, doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
+    text: '', parts: new Map(), empties: new Map(), keepSeq: -1, erasedTo: -1, failed: new Set(), cutPend: null, doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
     finalSeq: -1, finalDeadline: 0, finalReady: false, finalWhy: '',
     finishedAt: 0, gapLogged: false,
   };
@@ -434,7 +434,8 @@ async function ship(utt, st) {
   st.finalReady = false;
   // A follow-up has no phone side that drops the speech after a voice cancel: that speech is the next message.
   const drop = why === 'cancelled' && !st.orphan;
-  markDone(utt, st, drop);
+  // A piece spoken before the command and arriving after it was taken back too.
+  markDone(utt, st, drop, why === 'cancelled' || why === 'cmd' ? Math.max(-1, ...st.parts.keys()) : -1);
   cleanup(utt, drop ? null : st.doneSeqs);
 }
 
@@ -462,10 +463,10 @@ function cleanup(utt, keep) {
 // utterance instead; the short orphan flush delivers it within ~30s.
 function rehomeStraggler(utt, f, seq, info) {
   // Every finished message is followed by one more: `r`, `rr`... A piece that was already read there is a repeat.
-  let rid = `${utt}r`, repeat = false;
+  let rid = `${utt}r`, repeat = seq < info.erased;
   while (done.has(rid) && !repeat) {
     const d = done.get(rid);
-    if (d.cancelled || (d.seqs && d.seqs.has(seq))) repeat = true; else rid += 'r';
+    if (d.cancelled || seq < d.erased || (d.seqs && d.seqs.has(seq))) repeat = true; else rid += 'r';
   }
   if (repeat) {
     try { fs.unlinkSync(path.join(UTT_DIR, f)); } catch (_) {}
@@ -552,8 +553,9 @@ async function tick() {
           const heard = transcribe(full), raw = heard || '';
           if (heard === null) st.failed.add(seq);
           const clean = stripNoise(raw);
-          const junk = clean && st.sendPend && seq > st.sendPend.seq && isJunk(clean);
-          if (junk) log(`utt ${utt} seg ${seq}: "${clean}" после отложенного "${st.sendPend.word}" — шум, не речь`);
+          const pend = st.sendPend || st.cutPend;
+          const junk = clean && pend && seq > pend.seq && isJunk(clean);
+          if (junk) log(`utt ${utt} seg ${seq}: "${clean}" после отложенного "${pend.word}" — шум, не речь`);
           const text = junk || seq < st.erasedTo ? '' : clean;
           segText = text;
           // 27.09: two long dictations came back empty in every segment and the audio was deleted — nothing to check.
@@ -594,6 +596,8 @@ async function tick() {
             } else st.sendWord = st.sendPend.word;
             st.sendPend = null;
           }
+          if (st.cutPend && st.cutPend.cmd && !segText) st.sleepCmd = st.cutPend.cmd;
+          st.cutPend = null;
           continue;
         }
         // A late piece only fills the gap: what was said after it has already been judged.
@@ -611,10 +615,16 @@ async function tick() {
         // voice cancel arrived mid-stream (v36+ apps only: older apps can't
         // hear utt_cancelled and would silently lose everything after it)
         // In a piece cut by its length the word may be the middle of a sentence: like the send word, it waits for the next piece.
-        st.cancelPend = null;
+        const held = st.cutPend; st.cutPend = null;
+        const hold = cmd => {
+          if (!cut || !segText || st.finalSeen) return false;
+          st.cutPend = { seq, cmd, word: segText, deadline: Date.now() + (cut === 'probe' ? SEND_WAIT_PROBE : SEND_WAIT_LEN) };
+          st.sendPend = null;
+          relayPost('/uttcut', { utt, session_id: st.session });
+          return true;
+        };
         if (st.appV >= 36 && tailCancel(st.text)) {
-          if (cut && segText) st.cancelPend = { deadline: Date.now() + (cut === 'probe' ? SEND_WAIT_PROBE : SEND_WAIT_LEN) };
-          else await finalize(utt, st, 'cancelled');
+          if (!hold(null)) await finalize(utt, st, 'cancelled');
           continue;
         }
         // v0.98 (боевое: юзер сказал «отбой» десять раз — ничего. В логе слово РАСПОЗНАНО,
@@ -624,8 +634,9 @@ async function tick() {
           // v1.02 (боевое: «Отбой Отбой» не сработал, потому что НАКОПЛЕННЫЙ текст был уже
           // длиннее четырёх слов). Проверяем и последний сегмент отдельно: команда почти
           // всегда произносится одной короткой фразой после паузы.
-          const midCmd = parseCmd(st.text) || parseCmd(segText);
+          const midCmd = parseCmd(st.text) || parseCmd(segText) || (!segText && held && held.cmd);
           if (midCmd && midCmd.cmd === 'sleep') {
+            if (hold(midCmd)) continue;
             log(`utt ${utt}: КОМАНДА «отбой» в потоке из "${st.text.slice(0, 40)}" — закрываю`);
             await finalize(utt, st, 'cmd', midCmd);
             continue;
@@ -686,9 +697,10 @@ async function tick() {
       st.sendPend = null;
     }
     for (const [utt, st] of state) {
-      if (st.finishedAt || st.finalReady || st.finalSeen || !st.cancelPend || Date.now() <= st.cancelPend.deadline) continue;
-      st.cancelPend = null;
-      await finalize(utt, st, 'cancelled');
+      if (st.finishedAt || st.finalReady || st.finalSeen || !st.cutPend || Date.now() <= st.cutPend.deadline) continue;
+      const { cmd } = st.cutPend;
+      st.cutPend = null;
+      await finalize(utt, st, cmd ? 'cmd' : 'cancelled', cmd);
     }
     // finals: ship once every seq up to finalSeq has been seen (or the wait expires)
     for (const [utt, st] of state) {
@@ -709,7 +721,7 @@ async function tick() {
     // re-homed orphans (speech after a finalize) go out after 30s
     for (const [utt, st] of state) {
       const limit = st.orphan ? 30000 : 600000;
-      if (!st.finishedAt && !st.finalReady && !st.finalSeen && st.doneSeqs.size && Date.now() - lastTouch(utt) > limit) {
+      if (!st.finishedAt && !st.finalReady && !st.finalSeen && !st.cutPend && st.doneSeqs.size && Date.now() - lastTouch(utt) > limit) {
         log(`utt ${utt}: ${st.orphan ? 'orphan' : 'abandoned'}, flushing`);
         await finalize(utt, st, 'abandoned');
       }

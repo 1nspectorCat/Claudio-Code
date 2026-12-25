@@ -248,6 +248,9 @@ def stop_relay():
         if path and re.search(r'node(js)?(\.exe)?"?\s+"?$', program, re.I):   # the program itself, not an argument of another one
             try:
                 os.kill(int(pid), signal.SIGTERM)
+            except PermissionError:
+                print("The relay belongs to another user: it is still running.")
+                return False
             except OSError:     # it has just exited by itself
                 pass
             time.sleep(1)
