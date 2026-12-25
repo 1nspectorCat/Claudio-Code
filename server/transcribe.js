@@ -328,7 +328,7 @@ function newState(utt) {
   const meta = readMeta(utt);
   const st = {
     session: meta.session || '', appV: meta.v || 0, orphan: !!meta.orphan, noSil: !!meta.nosil,
-    text: '', parts: new Map(), empties: new Map(), keepSeq: -1, erasedTo: -1, doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
+    text: '', parts: new Map(), empties: new Map(), keepSeq: -1, erasedTo: -1, failed: new Set(), cancelPend: null, doneSeqs: new Set(), finalSeen: false, emptyMs: 0, warned: false,
     finalSeq: -1, finalDeadline: 0, finalReady: false, finalWhy: '',
     finishedAt: 0, gapLogged: false,
   };
@@ -403,8 +403,9 @@ async function finalize(utt, st, why, sleep) {
   }
   // A segment that never arrived (or that the engine failed on) must not be silent: the session acts on this text.
   // An orphan starts in the middle of the numbering, and pieces of the message before it are not missing.
-  const before = (st.orphan && (done.get(utt.slice(0, -1)) || {}).seqs) || new Set();
-  let gap = st.lost;
+  const before = new Set();
+  if (st.orphan) for (let p = utt.slice(0, -1); done.has(p); p = p.slice(0, -1)) for (const q of done.get(p).seqs) before.add(q);
+  let gap = [...st.failed].some(q => q > st.erasedTo);
   for (let i = Math.max(st.erasedTo + 1, st.orphan ? Math.min(...st.doneSeqs) : 0); i < Math.max(-1, ...st.doneSeqs); i++) if (!st.doneSeqs.has(i) && !before.has(i)) gap = true;
   if (text && gap) text = '(part of this dictation was lost on the way) ' + text;
   log(`utt ${utt} FINAL (${why}): "${text.slice(0, 80)}"`);
@@ -431,8 +432,10 @@ async function ship(utt, st) {
   }
   st.finishedAt = Date.now();
   st.finalReady = false;
-  markDone(utt, st, why === 'cancelled');
-  cleanup(utt, why === 'cancelled' ? null : st.doneSeqs);
+  // A follow-up has no phone side that drops the speech after a voice cancel: that speech is the next message.
+  const drop = why === 'cancelled' && !st.orphan;
+  markDone(utt, st, drop);
+  cleanup(utt, drop ? null : st.doneSeqs);
 }
 
 // v1.42 (боевое 15.10, ревью): финал посреди речи (стоп-слово, тишина, «отбой») стирал и
@@ -499,10 +502,10 @@ async function tick() {
       if (f.endsWith('.cancel')) {
         const utt = f.slice(0, -7);
         log(`utt ${utt}: cancel`);
-        // The tail that was already moved to a follow-up message (`r`) is cancelled with it.
-        for (const u of [utt, `${utt}r`, `${utt}rr`]) {
+        // The tail that was already moved to follow-up messages (`r`, `rr`...) is cancelled with it.
+        for (let u = utt; u === utt || done.has(u) || state.has(u) || fs.existsSync(path.join(UTT_DIR, `${u}.meta.json`)); u += 'r') {
           if (done.has(u)) done.get(u).cancelled = true;
-          else if (u === utt || state.has(u)) markDone(u, state.get(u), true);
+          else markDone(u, state.get(u), true);
           cleanup(u);
         }
       }
@@ -547,7 +550,7 @@ async function tick() {
         if (size > 100) {
           const t0 = Date.now();
           const heard = transcribe(full), raw = heard || '';
-          if (heard === null) st.lost = true;
+          if (heard === null) st.failed.add(seq);
           const clean = stripNoise(raw);
           const junk = clean && st.sendPend && seq > st.sendPend.seq && isJunk(clean);
           if (junk) log(`utt ${utt} seg ${seq}: "${clean}" после отложенного "${st.sendPend.word}" — шум, не речь`);
@@ -595,9 +598,10 @@ async function tick() {
         }
         // A late piece only fills the gap: what was said after it has already been judged.
         if ([...st.parts.keys()].some(k => k > seq)) {
-          const sleep = st.appV >= 54 && [spoken(st, seq + 1), segText].some(t => (parseCmd(t) || {}).cmd === 'sleep');
+          // A piece cut in the middle of speech is not a command: the words after it are already here.
+          const sleep = !cut && st.appV >= 54 && [spoken(st, seq + 1), segText].some(t => (parseCmd(t) || {}).cmd === 'sleep');
           // A command said on its own takes back what was said before it, not what was said after.
-          if (sleep || (st.appV >= 36 && !/\s/.test(segText) && tailCancel(segText))) {
+          if (sleep || (!cut && st.appV >= 36 && !/\s/.test(segText) && tailCancel(segText))) {
             log(`utt ${utt} seg ${seq}: late "${segText}" — erases the speech before it only`);
             for (const k of [...st.parts.keys()]) if (k <= seq) st.parts.delete(k);
             st.text = spoken(st); st.erasedTo = Math.max(st.erasedTo, seq);
@@ -606,7 +610,13 @@ async function tick() {
         }
         // voice cancel arrived mid-stream (v36+ apps only: older apps can't
         // hear utt_cancelled and would silently lose everything after it)
-        if (st.appV >= 36 && tailCancel(st.text)) { await finalize(utt, st, 'cancelled'); continue; }
+        // In a piece cut by its length the word may be the middle of a sentence: like the send word, it waits for the next piece.
+        st.cancelPend = null;
+        if (st.appV >= 36 && tailCancel(st.text)) {
+          if (cut && segText) st.cancelPend = { deadline: Date.now() + (cut === 'probe' ? SEND_WAIT_PROBE : SEND_WAIT_LEN) };
+          else await finalize(utt, st, 'cancelled');
+          continue;
+        }
         // v0.98 (боевое: юзер сказал «отбой» десять раз — ничего. В логе слово РАСПОЗНАНО,
         // но команды разбирались ТОЛЬКО на финале, а финала нет: юзер после «отбоя» молчит).
         // Короткая команда сна обязана срабатывать в потоке, как стоп-слово.
@@ -674,6 +684,11 @@ async function tick() {
       st.sendWord = st.sendPend.word;
       st.finalSeen = true; st.finalSeq = st.sendPend.seq; st.finalDeadline = Date.now() + 15000;
       st.sendPend = null;
+    }
+    for (const [utt, st] of state) {
+      if (st.finishedAt || st.finalReady || st.finalSeen || !st.cancelPend || Date.now() <= st.cancelPend.deadline) continue;
+      st.cancelPend = null;
+      await finalize(utt, st, 'cancelled');
     }
     // finals: ship once every seq up to finalSeq has been seen (or the wait expires)
     for (const [utt, st] of state) {

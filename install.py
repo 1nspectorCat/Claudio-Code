@@ -246,7 +246,10 @@ def stop_relay():
         pid, _, cmd = row.strip().partition(" ")
         program, path, _ = cmd.partition(os.path.join(RELAY, "relay.js"))
         if path and re.search(r'node(js)?(\.exe)?"?\s+"?$', program, re.I):   # the program itself, not an argument of another one
-            os.kill(int(pid), signal.SIGTERM)
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:     # it has just exited by itself
+                pass
             time.sleep(1)
     os.remove(pid_file)
     return True
@@ -398,7 +401,9 @@ def install(a):
             ipaddress.IPv4Address(ip)
         except ValueError:
             die("--address needs an IPv4 address")
-        hold_relay()
+        if not hold_relay():
+            release_relay()
+            die("the old relay could not be stopped. Stop its node program, delete %s and run this again" % os.path.join(RELAY, "relay.pid"))
         port = a.port or rc.get("port") or 8443
         if not a.port and not rc.get("port"):
             while port_busy(port):
