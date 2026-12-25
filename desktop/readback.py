@@ -25,7 +25,7 @@ DIR = os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~"), ".c
 TOGGLE = os.path.join(DIR, "ON")
 LOG = os.path.join(DIR, "readback.log")
 LOCK = os.path.join(DIR, "readback.lock")
-LASTSENT = os.path.join(DIR, "last_sent.txt")
+LASTSENT = os.path.join(DIR, "last_sent.json")
 DEFAULT_VOICE = "en-US-EmmaMultilingualNeural"   # reads other languages too
 # edge-tts times out often enough that one attempt loses parts of an answer, and a
 # listener who gets part 2 without part 1 has no way to notice. Smaller chunks
@@ -104,15 +104,20 @@ def release_lock():
         pass
 
 # ── dedup: never voice the exact same message twice in a row (kills double-fire) ──
-def is_duplicate(speech):
+# Remembered per session: two sessions that both answer "Done" are two messages.
+def is_duplicate(sid, speech):
     h = hashlib.md5(speech.encode("utf-8", "ignore")).hexdigest()
     try:
-        if os.path.exists(LASTSENT) and open(LASTSENT, encoding="utf-8").read().strip() == h:
-            return True
+        with open(LASTSENT, encoding="utf-8") as f:
+            last = dict(json.load(f))
     except Exception:
-        pass
+        last = {}
+    if last.pop(sid, None) == h:
+        return True
+    last[sid] = h
     try:
-        open(LASTSENT, "w", encoding="utf-8").write(h)
+        with open(LASTSENT, "w", encoding="utf-8") as f:
+            json.dump(dict(list(last.items())[-20:]), f)
     except Exception:
         pass
     return False
@@ -347,7 +352,7 @@ def main():
     speech = to_speech(text)[:HARD_CAP]
     if not speech.strip():
         return
-    if is_duplicate(speech):
+    if is_duplicate(sid, speech):
         log("skip duplicate"); return
 
     parts = chunk(speech, MAX_CHARS)
