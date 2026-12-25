@@ -60,6 +60,7 @@ object Cfg {
     var routeAsButton = false
 
     fun load(ctx: Context) {
+        Lang.load(ctx)
         val p = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
         url = p.getString("url", DEF_URL) ?: DEF_URL
         token = p.getString("token", "") ?: ""

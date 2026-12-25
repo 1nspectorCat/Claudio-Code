@@ -73,7 +73,8 @@ Privacy: [PRIVACY.md](docs/PRIVACY.md).
 
 ## Speech recognition
 
-By default the app uses Android's own speech recognizer (English, en-US). Optionally you can
+By default the app uses Android's own speech recognizer (English, en-US; Russian after you turn on
+"Русский язык / Russian" in the settings). Optionally you can
 run whisper.cpp on your own Linux server for better recognition in noise (`transcribe.js`, "advanced" →
 Whisper in the app). Whisper detects the language automatically; to pin it, set
 `WHISPER_LANG` (see [SETUP.md](docs/SETUP.md#whisper-optional-advanced)).

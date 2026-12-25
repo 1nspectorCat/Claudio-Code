@@ -211,4 +211,53 @@ public class ReleaseReadinessTest {
         assertEquals("next draft", edit.getText().toString());
         assertTrue(containsText((View)field("textStatus"), "✓"));
     }
+
+    // What a dictated phrase leaves to send: null = cancelled, "" = the phrase was only a command.
+    private String cleaned(String phrase) throws Exception {
+        BridgeService svc = Robolectric.buildService(BridgeService.class).get();
+        Method m = BridgeService.class.getDeclaredMethod("cleanPartialForSend", String.class);
+        m.setAccessible(true);
+        return (String)m.invoke(svc, phrase);
+    }
+
+    @Test public void russianIsChosenOnTheFirstScreenAndSurvivesARestart() throws Exception {
+        org.junit.Assume.assumeTrue(BuildConfig.FLAVOR.equals("store"));
+        boolean handsFree = Cfg.INSTANCE.getHandsFree();
+        try {
+            Cfg.INSTANCE.setHandsFree(true);
+            assertTrue(Lang.INSTANCE.getEn());
+            assertEquals("en-US", Lang.INSTANCE.getRecognizerTag());
+            assertNull(cleaned("cancel"));
+            assertEquals("", cleaned("send it"));
+            assertEquals("отмена", cleaned("отмена"));
+
+            java.io.File cue = new java.io.File(activity.getCacheDir(), "cue_1.wav");
+            assertTrue(cue.createNewFile());
+            TextView choose = findText((View)field("onboardOverlay"), "Переключить на русский");
+            assertNotNull(choose);
+            choose.performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertFalse("cues of the old language must go", cue.exists());
+
+            // A new process reads the choice from the settings.
+            controller.destroy();
+            controller = Robolectric.buildActivity(MainActivity.class).create();
+            activity = controller.get();
+            assertFalse(Lang.INSTANCE.getEn());
+            assertEquals("ru-RU", Lang.INSTANCE.getRecognizerTag());
+            assertEquals("ru", Lang.INSTANCE.getTtsLocale().getLanguage());
+            assertNotNull(findText((View)field("onboardOverlay"), "первый запуск"));
+            Cfg.INSTANCE.setHandsFree(true);
+            assertNull(cleaned("Отмена."));
+            assertEquals("Купи хлеба", cleaned("Купи хлеба, отправь"));
+            assertEquals("Купи хлеба", cleaned("Купи хлеба отправляй пожалуйста"));
+            assertEquals("это правда", cleaned("это правда"));
+            for (String w : new String[] {"отправил", "отправлю", "отправлено", "отправка", "оправдано"})
+                assertEquals("письмо " + w, cleaned("письмо " + w));
+            assertEquals("cancel", cleaned("cancel"));
+        } finally {
+            Cfg.INSTANCE.setHandsFree(handsFree);
+            Lang.INSTANCE.choose(RuntimeEnvironment.getApplication(), true);
+        }
+    }
 }

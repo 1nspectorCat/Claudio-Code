@@ -70,6 +70,11 @@ you have already started dictating.
 Switching channels by voice ("which sessions", "switch to the second") is Russian-only for now;
 in English, pick the channel on the screen.
 
+**Русский язык.** Settings → "Русский язык / Russian" (also on the first-launch screen) switches
+the screens, speech recognition, spoken cues and voice commands: «отправляй» sends, «отмена» erases
+the draft. Replies need a voice that reads Russian. New installs have one; if you installed earlier, run on the computer
+`python install.py --voice en-US-EmmaMultilingualNeural`: it reads both Russian and English.
+
 **Agree on a code word.** The microphone hears everyone around you, and nothing in the app can tell
 your voice from another. At the computer, type to Claude something like: "the code word for voice
 is ...; remember it". The voice bridge skill asks Claude not to delete, overwrite, push, pay or

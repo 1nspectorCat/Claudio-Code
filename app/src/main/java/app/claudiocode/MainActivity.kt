@@ -3617,6 +3617,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { settingsOverlay.visibility = View.GONE }
         })
 
+        col.addView(switchRow("Русский язык / Russian", tr("экран, распознавание речи и голосовые команды", "screen, speech recognition and voice commands"),
+            { !Lang.en }, { on -> if (on == Lang.en) { setLanguage(!on); langSwitch?.isChecked = !Lang.en } }, { langSwitch = it }))
+        col.addView(divider(), LinearLayout.LayoutParams(MATCH_PARENT, 1))
         // v1.04 (слово юзера: «надел наушники — работаю в них, снял — с телефона»)
         col.addView(switchRow(tr("сам следовать за наушниками", "follow the headphones automatically"),
             tr("надел — звук в них, снял — вслух; ничего не переключать руками", "put them on — sound goes there, take them off — it plays aloud; no manual switching"),
@@ -3777,6 +3780,18 @@ class MainActivity : AppCompatActivity() {
             serviceBtn.text = if (BridgeService.running) tr("остановить сервис", "stop service") else tr("запустить сервис", "start service")
     }
 
+    private var langSwitch: Switch? = null
+
+    private fun setLanguage(english: Boolean) {
+        if (BridgeService.instance?.hasUnsentWords() == true) {
+            android.widget.Toast.makeText(this, tr("сначала отправь начатое", "send what you started first"), android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        Lang.choose(this, english)
+        if (BridgeService.running) restartService()
+        recreate()
+    }
+
     private fun restartService() {
         LogBus.add(tr("перезапускаю сервис с новыми настройками", "restarting the service with new settings"))
         stopService(Intent(this, BridgeService::class.java))
@@ -3830,6 +3845,10 @@ class MainActivity : AppCompatActivity() {
         col.addView(tv(tr("первый запуск", "first launch"), 17f, cText, bold = true))
         col.addView(tv(tr("рация говорит с ТВОИМ сервером — общего облака нет", "the radio talks to YOUR server — there is no shared cloud"), 11f, cDim).apply {
             setPadding(0, dp(4), 0, dp(12))
+        })
+        col.addView(tv(tr("Switch to English", "Переключить на русский"), 13f, cPlay, bold = true).apply {
+            setPadding(0, dp(4), 0, dp(14))
+            setOnClickListener { setLanguage(!Lang.en) }
         })
 
         fun step(n: String, body: String, code: String?): LinearLayout {

@@ -75,8 +75,12 @@ class BridgeService : Service() {
         // v0.36: версия из BuildConfig — единый источник с gradle (versionName), конец рассинхрона
         val APP_VERSION: String = BuildConfig.VERSION_NAME
         const val CH = "bridge"
-        val SEND_WORDS = if (Lang.en) listOf("send") else listOf("отправляй", "отправляйте")
-        val CANCEL_WORDS = if (Lang.en) listOf("cancel") else listOf("отмена", "отменить")
+        val SEND_WORDS get() = if (Lang.en) listOf("send") else listOf("отправляй", "отправляйте")
+        private val SEND_RE = Regex("^([оа]т?|т)п+рав[а-яёa-z0-9]*$")
+        // Forms of a story, not of an order: the same list as NOT_SEND_RE in server/transcribe.js.
+        private val NOT_SEND_RE = Regex("^([оа]т?|т)п+рав(ил|лял|лен|лён|лю$|ит$|итс|ят|ител|лени|им$|ишь|ляешь|к|д)")
+        fun isSendWord(w: String) = SEND_RE.matches(w) && !NOT_SEND_RE.containsMatchIn(w)
+        val CANCEL_WORDS get() = if (Lang.en) listOf("cancel") else listOf("отмена", "отменить")
         // store: отправка только когда ВЕСЬ сегмент — одна из этих фраз («I'll send» не шлёт).
         val EN_SEND_PHRASES = setOf("send", "send it", "send please", "send now")
 
@@ -621,7 +625,7 @@ class BridgeService : Service() {
     // инициализации TTS (prewarmCues) — обычный HashMap здесь стал бы гонкой на ровном месте.
     private val cueFiles = java.util.concurrent.ConcurrentHashMap<String, File>()
     private var cuePlayer: MediaPlayer? = null
-    private val CUE_PHRASES = listOf(
+    private val CUE_PHRASES get() = listOf(
         tr("рация на связи", "radio online"), tr("связь потеряна", "connection lost"), tr("слушаю", "listening"), tr("ушло", "sent"), tr("отменено", "cancelled"), tr("стоп", "stop"), tr("пауза", "paused"),
         tr("микрофон выключен", "microphone off"), tr("ничего не расслышал", "didn't catch anything"), tr("гарнитура не отвечает", "headset not responding"), tr("есть ответы", "replies waiting"),
         tr("не знаю, кому отправить", "no one to send to"), tr("распознавание молчит", "recognition is silent"), tr("канал не слушает", "channel is not listening"),
@@ -2028,6 +2032,9 @@ class BridgeService : Service() {
             (Cfg.whisper && uttId.isNotEmpty() &&
                 (uttSpeechMs + segLiveMs > 600 || (recThread != null && System.currentTimeMillis() - lastVoiceTs < 2500)))
 
+    // Restarting the service now would lose these words.
+    fun hasUnsentWords() = speechInFlight() || unsent.isNotEmpty()
+
     @Volatile private var pendingTargetSid: String? = null
     private var pendingTargetListen = false
     private var pendingCloseUtt = ""      // какой именно utt дожидаемся
@@ -3073,7 +3080,7 @@ class BridgeService : Service() {
                 val u = o.optString("utt")
                 if (u.isNotEmpty() && u == uttId) {
                     cutNowUtt = u
-                    LogBus.add(tr("сервер услышал «отправляй» — проверяю, договорил ли", "server heard “send” — checking whether you are done"))
+                    LogBus.add(tr("сервер услышал команду — проверяю, договорил ли", "server heard a command — checking whether you are done"))
                 }
             }
             "utt_warn" -> {
@@ -5574,15 +5581,14 @@ class BridgeService : Service() {
         if (CANCEL_WORDS.contains(norm)) return null
         if (!Cfg.handsFree) return t.trim()
         val words = norm.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val sendRe = Regex("^([оа]т?|т)п+рав\\w*$")
         val tailFillers = setOf("пожалуйста", "сейчас", "давай", "сообщение", "это", "уже", "быстро")
         var idxSend = -1
         if (Lang.en) {
             if (EN_SEND_PHRASES.contains(words.joinToString(" "))) return ""   // весь сегмент — команда
         } else if (words.isNotEmpty()) {
             val li = words.size - 1
-            if (sendRe.matches(words[li])) idxSend = li
-            else if (words.size >= 2 && tailFillers.contains(words[li]) && sendRe.matches(words[li - 1])) idxSend = li - 1
+            if (isSendWord(words[li])) idxSend = li
+            else if (words.size >= 2 && tailFillers.contains(words[li]) && isSendWord(words[li - 1])) idxSend = li - 1
         }
         if (idxSend < 0) return t.trim()
         val matched = words[idxSend]
@@ -5617,15 +5623,14 @@ class BridgeService : Service() {
             // частейшие слова живой речи. Любое из них последним словом = мгновенная отправка посреди
             // мысли. Теперь приставка ОБЯЗАТЕЛЬНА (от/о/ат/а/т + прав...): искажения SCO по-прежнему
             // ловятся, а «правда/правильно» — уже нет.
-            val sendRe = Regex("^([оа]т?|т)п+рав\\w*$")
             val tailFillers = setOf("пожалуйста", "сейчас", "давай", "сообщение", "это", "уже", "быстро")
             var idxSend = -1
             if (Lang.en) {
                 if (EN_SEND_PHRASES.contains(words.joinToString(" "))) idxSend = 0
             } else if (words.isNotEmpty()) {
                 val li = words.size - 1
-                if (sendRe.matches(words[li])) idxSend = li
-                else if (words.size >= 2 && tailFillers.contains(words[li]) && sendRe.matches(words[li - 1])) idxSend = li - 1
+                if (isSendWord(words[li])) idxSend = li
+                else if (words.size >= 2 && tailFillers.contains(words[li]) && isSendWord(words[li - 1])) idxSend = li - 1
             }
             if (idxSend >= 0) {
                 cancelAutoSend()
