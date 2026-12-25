@@ -15,11 +15,14 @@ command -v openssl >/dev/null || { echo "need openssl"; exit 1; }
 command -v curl >/dev/null || { echo "need curl (apt install curl)"; exit 1; }
 [ -f relay.js ] || { echo "relay.js not found next to this script"; exit 1; }
 
-# relay.js needs the ws module — the only npm dependency
-if ! node -e "require('ws')" 2>/dev/null; then
+umask 077  # the token, the key and the recordings are for this user only
+[ ! -f config.json ] || chmod 600 config.json
+
+# relay.js needs the ws module — the only npm dependency; before 8.23.4 it has known holes
+if ! node -e "const v=require('ws/package.json').version.split('.').map(Number);process.exit(v[0]>8||v[0]==8&&(v[1]>23||v[1]==23&&v[2]>=4)?0:1)" 2>/dev/null; then
   command -v npm >/dev/null || { echo "need npm to install the ws module (apt install npm)"; exit 1; }
   echo "installing ws module..."
-  npm install --no-audit --no-fund ws
+  npm install --no-audit --no-fund ws@^8.23.4
 fi
 
 # Public IP: env IP wins; curl needs -f (ifconfig.me can answer 200 with junk)
@@ -80,14 +83,14 @@ if command -v pm2 >/dev/null; then
   pm2 restart voice-relay 2>/dev/null || pm2 start relay.js --name voice-relay
   pm2 save >/dev/null 2>&1 || true
 elif health; then
-  echo "the relay is already running on port $PORT — not starting a second one"
+  STALE=1  # it may be an older relay.js; said at the very end, the link is still useful
 else
   echo "(hint: install pm2 to keep the relay alive across reboots: npm i -g pm2)"
   nohup node relay.js >relay.out 2>&1 &
 fi
 
-# Honest check: print the link only if the relay really answers
-sleep 2
+# Honest check: print the link only if the relay really answers (a cold start can take seconds)
+for _ in $(seq 15); do sleep 1; ! health || break; done
 if ! health; then
   echo
   echo "ERROR: the relay does not answer at https://127.0.0.1:$PORT/status"
@@ -119,3 +122,9 @@ echo "  python install.py --server \"https://$IP:$PORT|$TOKEN|$PIN\""
 echo
 echo "firewall: open TCP port $PORT in your cloud provider's panel"
 echo "  (and run: sudo ufw allow $PORT/tcp  if ufw is active)"
+
+if [ -n "${STALE:-}" ]; then
+  echo
+  echo "NOTE: the relay was already running and was NOT restarted. If you have just updated the files,"
+  echo "  stop it (pkill -f 'node.*relay.js') and rerun this script to start the new version."
+fi

@@ -80,7 +80,9 @@ const isSendWord = (w) => SEND_RE.test(w) && !NOT_SEND_RE.test(w);
 // сюда НЕ попадают — именно на широком шаблоне в v0.12 отправляло посреди фразы.
 const SEND_SPLIT_RE = /^п+равля[а-яё]*$/;
 const SEND_PREFIX = new Set(['от', 'о', 'ат', 'а', 'т']);
-const CANCEL_RE = /^отмен[а-яёa-z0-9]*$/;   // «отмена/отменить/отмени» — voice cancel (v0.36)
+// «отмена/отменить/отмени» — voice cancel (v0.36). Command forms only: «встречу отменили»,
+// «рейс отменён» at the end of a story used to erase the whole message.
+const CANCEL_RE = /^отмен(а|и|ите|ить|яй|яйте|яю|яем)$/;
 const FILLERS = new Set(['пожалуйста', 'сейчас', 'давай', 'сообщение', 'это', 'уже', 'быстро']);
 const norm = (w) => w.toLowerCase().replace(/[^а-яёa-z0-9]/g, '');
 
@@ -89,10 +91,15 @@ const norm = (w) => w.toLowerCase().replace(/[^а-яёa-z0-9]/g, '');
 // "I'll send", "don't send", "please send" never fire.
 const EN_SEND = new Set(['send', 'send it', 'send please', 'send now']);
 const EN_CANCEL = new Set(['cancel']);
-const enNorm = (s) => s.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+const enNorm = (s) => s.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, ' ').replace(/\s+/g, ' ').trim();
 function lastSentence(text) {
-  const m = text.match(/([^.!?]*)[.!?\s]*$/);
-  return { phrase: enNorm(m[1]), at: m.index, raw: m[1].trim() };
+  // Backwards by hand: a regex anchored at the end is quadratic on a long text without periods.
+  let end = text.length;
+  while (end && /[.!?\s]/.test(text[end - 1])) end--;
+  let at = end;
+  while (at && !/[.!?]/.test(text[at - 1])) at--;
+  const raw = text.slice(at, end).trim();
+  return { phrase: enNorm(raw), at, raw };
 }
 
 function stripSendWord(text) {
@@ -247,7 +254,7 @@ function parseCmd(text) {
   if (w.some((x) => /^(опус|opus|джемин|gemini|флэш|флеш|flash|фейбл|fable|сонет|sonnet|хайку|haiku|модел|агент|клод|claude)/.test(x))) return null;
   for (const x of w) {
     if (/^[1-9]$/.test(x)) return { cmd: 'switch', n: parseInt(x, 10) };
-    if (NUM_WORD[x]) return { cmd: 'switch', n: NUM_WORD[x] };
+    if (Object.hasOwn(NUM_WORD, x)) return { cmd: 'switch', n: NUM_WORD[x] };
     for (const [p, n] of ORD_PREFIX) if (x.startsWith(p)) return { cmd: 'switch', n };
   }
   // Номер мог слипнуться со словом («сессию 2» → «CSU2»). Ищем цифру ВНУТРИ токена —
@@ -342,7 +349,9 @@ function transcribe(wav) {
   }
 }
 
-async function finalize(utt, st, why) {
+async function finalize(utt, st, why, sleep) {
+  // A retry repeats exactly what was sent before: the relay may have taken it and lost only the answer.
+  if (st.payload) return ship(utt, st);
   // Session id can arrive with a later segment than the one that created the
   // state — re-read the freshest meta before routing.
   const meta = readMeta(utt);
@@ -367,7 +376,8 @@ async function finalize(utt, st, why) {
   // обязателен: приложение до 54 события utt_cmd не понимает и молча потеряло бы сообщение.
   let cmd = null;
   if (text && why !== 'cancelled' && st.appV >= 54) {
-    cmd = parseCmd(text);
+    // «Отбой» as a phrase of its own erases the whole draft, not only a draft that consists of it.
+    cmd = sleep || parseCmd(text);
     if (cmd) {
       log(`utt ${utt}: КОМАНДА РАЦИИ ${JSON.stringify(cmd)} из "${text}" — в сессию не отправляю`);
       cmd.src = text;   // телефон покажет в журнале, что именно было съедено командой
@@ -376,16 +386,23 @@ async function finalize(utt, st, why) {
   }
   log(`utt ${utt} FINAL (${why}): "${text.slice(0, 80)}"`);
   // v1.42: причина финала едет в телефон — в журнале видно, ПОЧЕМУ сервер закрыл сообщение
-  const code = await relayPost('/uttdone', {
+  st.payload = {
     utt, session_id: st.session, text, empty: !text && !cmd, cancelled: why === 'cancelled', cmd,
     why: why === 'final' && st.sendWord ? 'send-word' : why, word: st.sendWord || '',
     orphan: !!st.orphan,   // v1.42: хвост после чужого финала — телефон не скажет второе «ушло»
-  });
+  };
+  st.finalWhy = why;
+  return ship(utt, st);
+}
+
+async function ship(utt, st) {
+  const why = st.finalWhy;
+  const code = await relayPost('/uttdone', st.payload);
   if (code !== 200) {
     // Relay down/restarting: keep the text, retry on the next tick — a restart
     // in this window used to silently delete the whole message.
     st.finalReady = true;
-    st.finalWhy = why;
+    st.retryAt = code ? Date.now() + 5000 : 0;   // the relay answered with a refusal: do not hammer it
     log(`utt ${utt}: uttdone failed (${code}) — retry next tick`);
     return;
   }
@@ -404,7 +421,7 @@ const cutMark = (utt, seq) => path.join(UTT_DIR, `${utt}_${String(seq).padStart(
 function cleanup(utt, keep) {
   try {
     for (const f of fs.readdirSync(UTT_DIR)) {
-      if (!f.startsWith(utt)) continue;
+      if (!f.startsWith(`${utt}_`) && !f.startsWith(`${utt}.`)) continue;   // not another utt with the same beginning
       // v1.42: метка .cut непрочитанного сегмента остаётся вместе с ним (переедет в rehome)
       const m = keep && f.match(/^([a-z0-9]+)_(\d{3})(_F)?\.(wav|cut)$/);
       if (m && m[1] === utt && !keep.has(parseInt(m[2], 10))) continue;
@@ -446,7 +463,7 @@ async function tick() {
   try {
     // retry finalizations that failed because the relay was unreachable
     for (const [utt, st] of state) {
-      if (st.finalReady) await finalize(utt, st, st.finalWhy || 'final');
+      if (st.finalReady && Date.now() >= (st.retryAt || 0)) await finalize(utt, st, st.finalWhy || 'final');
     }
     const files = fs.readdirSync(UTT_DIR).sort();
     // cancels first
@@ -454,8 +471,12 @@ async function tick() {
       if (f.endsWith('.cancel')) {
         const utt = f.slice(0, -7);
         log(`utt ${utt}: cancel`);
-        markDone(utt, state.get(utt), true);
-        cleanup(utt);
+        // The tail that was already moved to a follow-up message (`r`) is cancelled with it.
+        for (const u of [utt, `${utt}r`]) {
+          if (done.has(u)) done.get(u).cancelled = true;
+          else if (u === utt || state.has(u)) markDone(u, state.get(u), true);
+          cleanup(u);
+        }
       }
     }
     for (const f of files) {
@@ -482,6 +503,7 @@ async function tick() {
           continue;
         }
         const st = state.get(utt) || newState(utt);
+        if (st.finalReady) continue;   // its text is fixed: this speech belongs to the next message
         if (st.doneSeqs.has(seq)) { try { fs.unlinkSync(full); } catch (_) {} continue; }
         // send-word finalize is pending: higher seqs belong to the NEXT
         // utterance — leave them on disk, they'll be re-homed after finalize
@@ -526,6 +548,8 @@ async function tick() {
           // tiny final overtook it. Completeness is checked below.
           st.finalSeen = true;
           st.finalSeq = seq;
+          const last = segText && parseCmd(segText);
+          if (last && last.cmd === 'sleep') st.sleepCmd = last;
           st.finalDeadline = Date.now() + 15000;
           // v1.42: финал разрешает отложенное стоп-слово: слова в нём — речь шла дальше
           if (st.sendPend) {
@@ -550,7 +574,7 @@ async function tick() {
           const midCmd = parseCmd(st.text) || parseCmd(segText);
           if (midCmd && midCmd.cmd === 'sleep') {
             log(`utt ${utt}: КОМАНДА «отбой» в потоке из "${st.text.slice(0, 40)}" — закрываю`);
-            await finalize(utt, st, 'cmd');
+            await finalize(utt, st, 'cmd', midCmd);
             continue;
           }
         }
@@ -610,10 +634,10 @@ async function tick() {
       let missing = -1;
       for (let i = 0; i < st.finalSeq; i++) if (!st.doneSeqs.has(i)) { missing = i; break; }
       if (missing < 0) {
-        await finalize(utt, st, st.appV >= 36 && tailCancel(st.text) ? 'cancelled' : 'final');
+        await finalize(utt, st, st.appV >= 36 && tailCancel(st.text) ? 'cancelled' : 'final', st.sleepCmd);
       } else if (Date.now() > st.finalDeadline) {
         log(`utt ${utt}: seq ${missing} never arrived — finalizing with a gap`);
-        await finalize(utt, st, 'final');
+        await finalize(utt, st, 'final', st.sleepCmd);
       } else if (!st.gapLogged) {
         st.gapLogged = true;
         log(`utt ${utt}: waiting for seq ${missing} before finalize`);
@@ -623,7 +647,7 @@ async function tick() {
     // re-homed orphans (speech after a finalize) go out after 30s
     for (const [utt, st] of state) {
       const limit = st.orphan ? 30000 : 600000;
-      if (!st.finishedAt && !st.finalSeen && st.doneSeqs.size && Date.now() - lastTouch(utt) > limit) {
+      if (!st.finishedAt && !st.finalReady && !st.finalSeen && st.doneSeqs.size && Date.now() - lastTouch(utt) > limit) {
         log(`utt ${utt}: ${st.orphan ? 'orphan' : 'abandoned'}, flushing`);
         await finalize(utt, st, 'abandoned');
       }

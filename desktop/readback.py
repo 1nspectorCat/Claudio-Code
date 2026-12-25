@@ -36,6 +36,38 @@ SYNTH_TIMEOUT = 60        # seconds per part — a hung edge-tts can't stall the
 SYNTH_RETRIES = 4         # attempts per part, with a growing pause
 LOCK_TTL = 240            # seconds — a lock fresher than this means another run is active
 
+def read_tail(path, start=4 << 20, cap=64 << 20):
+    """Entries from the end of the transcript, enough to hold the last answer and the human message before it."""
+    size = os.path.getsize(path)
+    n = start
+    while True:
+        with open(path, "rb") as f:
+            f.seek(max(0, size - n))
+            raw = f.read()
+        lines = raw.split(b"\n")
+        if size > n:
+            lines = lines[1:]          # the first line is cut in the middle
+        objs, said, asked = [], False, False
+        for ln in lines:
+            try:
+                o = json.loads(ln.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if not isinstance(o, dict) or o.get("type") not in ("user", "assistant"):
+                continue
+            objs.append(o)
+            m = o.get("message")
+            c = m.get("content") if isinstance(m, dict) else None
+            texts = [c] if isinstance(c, str) else [b.get("text") or "" for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
+            if o["type"] == "assistant":
+                said = said or any(t.strip() for t in texts)
+            else:
+                asked = asked or any(t.strip() and not t.lstrip().startswith(("[SYSTEM", "<")) for t in texts)
+        if (said and asked) or n >= size or n >= cap:
+            return objs
+        n *= 4
+
+
 def log(m):
     try:
         from datetime import datetime
@@ -259,17 +291,10 @@ def main():
         pass
 
     text = None
-    with open(tpath, encoding="utf-8") as f:
-        lines = [ln for ln in f.read().split("\n") if ln.strip()]
 
     # Parse once so we can grab both the assistant reply AND the human message
     # it answered (cheap context line for the walkie-talkie — no LLM needed).
-    objs = []
-    for ln in lines:
-        try:
-            objs.append(json.loads(ln))
-        except Exception:
-            continue
+    objs = read_tail(tpath)
 
     ai_idx = None
     for i in range(len(objs) - 1, -1, -1):
@@ -375,7 +400,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        log("fatal: %s" % e)
+        log("fatal: %r" % e)
     finally:
         release_lock()
     sys.exit(0)

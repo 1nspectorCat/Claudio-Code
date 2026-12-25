@@ -58,7 +58,8 @@ and install the app, scan the second one to connect it. (The app's first screen 
 script: you do not need it.)
 
 **3. Talk.** Restart Claude Code and type `/voice-bridge` in a session. You hear the reply in your
-earphones. Tap the circle, say "hello", tap it again to send.
+earphones. Tap the circle, say "hello", tap it again to send. Before you use it outdoors, agree on a
+[code word](docs/GUIDE.md#voice): the microphone hears other people too.
 
 **Outside the house.** On the same Wi-Fi it works right away. To use it on the street, install
 [Tailscale](https://tailscale.com/download) (free for personal use) on the computer and the phone,

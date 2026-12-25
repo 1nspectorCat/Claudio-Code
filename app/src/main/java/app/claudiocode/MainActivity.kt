@@ -98,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     ) { uris -> uris.forEach { sendFile(it) } }
     private lateinit var textStatus: TextView
     private var textSending = false
+    private var typedId = "" to ""   // channel and text -> id: sending the same unsent text again is a repeat
 
     // ── оверлеи ──
     private lateinit var sheetOverlay: FrameLayout
@@ -790,7 +791,8 @@ class MainActivity : AppCompatActivity() {
             showTextStatus(tr("не ушло: кривой пин в настройках", "not sent: bad pin in settings"), cPlay)
             return
         }
-        val body = JSONObject().put("session_id", sid).put("text", tr("(набрано текстом) $raw", "(typed) $raw")).toString()
+        if (typedId.first != "$sid\n$raw") typedId = "$sid\n$raw" to java.util.UUID.randomUUID().toString()
+        val body = JSONObject().put("session_id", sid).put("text", tr("(набрано текстом) $raw", "(typed) $raw")).put("mid", typedId.second).toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
         val req = try {
             Request.Builder().url("${Cfg.url}/say?token=${Cfg.token}").post(body).build()
@@ -825,6 +827,7 @@ class MainActivity : AppCompatActivity() {
                         LogBus.add(tr("текст НЕ ушёл в «$name»: $code ${respBody?.take(80)}", "text NOT sent to “$name”: $code ${respBody?.take(80)}"))
                         return@post
                     }
+                    typedId = "" to ""
                     if (textEdit.text.toString() == draft) textEdit.setText("")
                     textSendBtn.performHapticFeedback(
                         if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM

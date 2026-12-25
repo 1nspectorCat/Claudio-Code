@@ -4,6 +4,7 @@
 // user replies). Single TLS port, token-gated.
 const fs = require('fs');
 const path = require('path');
+const stream = require('stream');
 const crypto = require('crypto');
 const WebSocket = require('ws');
 
@@ -12,6 +13,7 @@ const CFG = JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8'));
 const AUDIO_DIR = path.join(DIR, 'audio');
 const UTT_DIR = path.join(DIR, 'utt');   // raw dictation segments awaiting whisper
 const LOG = path.join(DIR, 'relay.log');
+process.umask(0o077); // voice, messages and logs are for the relay's own user only
 // Optional parts, off on a fresh install:
 //  - HUB: sandboxed-helper endpoints, enabled by configured hub tokens.
 //  - CODEX: durable managed-channel queues (/channel/*), on when HUB is on, or
@@ -46,8 +48,29 @@ function validHub(name) { return name === 'server' || name === 'laptop'; }
 if (!fs.existsSync(AUDIO_DIR)) fs.mkdirSync(AUDIO_DIR, { recursive: true });
 if (!fs.existsSync(UTT_DIR)) fs.mkdirSync(UTT_DIR, { recursive: true });
 
+// umask covers new files only: close what an older version left readable
+for (const [f, mode] of [[AUDIO_DIR, 0o700], [UTT_DIR, 0o700], [LOG, 0o600]]) try { fs.chmodSync(f, mode); } catch (_) {}
+
+// A message is one line for its reader. Split, not \s*NL\s*: that is quadratic on a long run of spaces.
+const oneLine = s => s.split(/[\n\r\v\f\u0085\u2028\u2029]+/).map(p => p.trim()).filter(Boolean).join(' / ');
+
+// A sender that lost our answer repeats the request: the same order must not be queued twice.
+const taken = new Set();
+const take = key => { taken.add(key); if (taken.size > 500) taken.delete(taken.values().next().value); };
+
+// Only the relay writes these tags: inside a message they would pass for another line of the owner.
+const plainTags = s => s.replace(/\[(?=\s*(?:голос\s+с|файл\s+с|система\s+рац|voice\s+from))/giu, '(');
+const plainName = s => path.basename(s).replace(/[^\p{L}\p{M}\p{N} ._()-]/gu, '');
+
+const put = (name, data) => {
+  const f = path.join(UTT_DIR, name);
+  fs.writeFileSync(f + '.tmp', data); fs.renameSync(f + '.tmp', f);
+};
+
+const shortId = s => (typeof s === 'string' ? s.slice(0, 100) : '');
+
 function log(m) {
-  const line = `[${new Date().toISOString()}] ${m}\n`;
+  const line = `[${new Date().toISOString()}] ${String(m).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ')}\n`;
   try { fs.appendFileSync(LOG, line); } catch (_) {}
   process.stdout.write(line);
 }
@@ -141,7 +164,10 @@ function readBody(req, cb, limit = 15 * 1024 * 1024) {
   const chunks = [];
   let size = 0;
   req.on('data', c => { size += c.length; if (size > limit) { req.destroy(); } else chunks.push(c); });
-  req.on('end', () => cb(Buffer.concat(chunks)));
+  // The handler's try/catch is long gone when the body arrives: a throw here would stop the relay.
+  req.on('end', () => {
+    try { cb(Buffer.concat(chunks)); } catch (e) { log(`bad request body: ${e.message}`); req.refuse(); }
+  });
 }
 
 const hubSids = new Map(); // sid -> last use; at most 20 per owning hub within a day
@@ -170,6 +196,7 @@ const hubSecrets = new Map(); // hub:req -> {hub, body, ts}
 // Files for hub channels: phone -> relay disk -> hub, once. 20 MB each, 100 MB total, 30 min.
 const HUBFILE_DIR = path.join(DIR, 'hubfiles');
 if (HUB && !fs.existsSync(HUBFILE_DIR)) fs.mkdirSync(HUBFILE_DIR, { recursive: true, mode: 0o700 });
+if (HUB) for (const f of fs.readdirSync(HUBFILE_DIR)) try { fs.unlinkSync(path.join(HUBFILE_DIR, f)); } catch (_) {}
 const hubFiles = new Map(); // id -> {session, name, size, ts}
 function pruneHubFiles() {
   const now = Date.now();
@@ -188,6 +215,7 @@ function handler(req, res) {
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(obj));
   };
+  req.refuse = () => { if (!res.headersSent) send(400, { error: 'bad request body' }); };
   let url;
   try { url = new URL(req.url, 'http://x'); } catch (_) { return send(400, { error: 'bad url' }); }
   try {
@@ -336,8 +364,10 @@ function handler(req, res) {
       readBody(req, (buf) => {
         let body = {};
         try { body = JSON.parse(buf.toString('utf8')); } catch (_) { return send(400, { error: 'bad json' }); }
-        const sid = body.session_id;
-        const text = (body.text || '').trim();
+        const sid = typeof body.session_id === 'string' ? body.session_id : '';
+        const raw = typeof body.text === 'string' ? body.text.trim() : '';
+        const text = raw.startsWith('[СИСТЕМА РАЦИИ]') ? '[' + plainTags(raw.slice(1)) : plainTags(raw);
+        const mid = shortId(body.mid);
         if (!sid || !text) return send(400, { error: 'need session_id and text' });
         // Never cut silently: an over-long message is refused so the sender knows.
         if (text.length > MSG_MAX) {
@@ -350,14 +380,19 @@ function handler(req, res) {
         }
         const q = inbox.get(sid);
         if (managedChannels.has(sid) && q.length >= 50) return send(429, { error: 'Codex queue full' });
-        q.push({ text, ts: Date.now() });
+        if (mid && (taken.has(`${sid} ${mid}`) || q.some(m => m.mid === mid))) {
+          log(`say -> ${sid.slice(0, 8)}: repeat of ${mid}, not queued again`);
+          return send(200, { ok: true, ws: 0, queued: q.length, unread: !readerFresh(sid) });
+        }
+        q.push({ text, ts: Date.now(), ...(mid && { mid }) });
         while (q.length > 50) q.shift();
         if (managedChannels.has(sid) && !persistRadio()) { q.pop(); return send(503, { error: 'message not saved' }); }
         if (req.headers['x-claudio-diagnostic'] !== '1') markOwnerAlive(); // real phone input only
         const subs = sessions.get(sid);
         let n = 0;
-        if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[VOICE FROM PHONE] ${text}`); n++; }
+        if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[VOICE FROM PHONE] ${oneLine(text)}`); n++; }
         log(`say -> ${sid.slice(0, 8)}: ws ${n}, queued ${q.length}, ${text.slice(0, 60)}`);
+        if (mid) take(`${sid} ${mid}`);
         send(200, { ok: true, ws: n, queued: q.length, unread: !readerFresh(sid) });
       });
       return;
@@ -383,7 +418,7 @@ function handler(req, res) {
             log(`utt ${utt}: cancelled by phone`);
             return send(200, { ok: true });
           }
-          fs.writeFileSync(path.join(UTT_DIR, `${utt}.meta.json`),
+          put(`${utt}.meta.json`,
             JSON.stringify({ session: sid, ts: Date.now(), v: parseInt(url.searchParams.get('v') || '0', 10), nosil: url.searchParams.get('nosil') === '1' }));
           const name = `${utt}_${String(seq).padStart(3, '0')}${fin ? '_F' : ''}.wav`;
           // v1.42: segment cut mid-speech (len = 20s cap, probe = probe after such a cut).
@@ -391,8 +426,8 @@ function handler(req, res) {
           const cut = url.searchParams.get('cut') || '';
           if (!fin && buf.length && (cut === 'len' || cut === 'probe'))
             fs.writeFileSync(path.join(UTT_DIR, `${utt}_${String(seq).padStart(3, '0')}.cut`), cut);
-          if (buf.length) fs.writeFileSync(path.join(UTT_DIR, name), buf);
-          else if (fin) fs.writeFileSync(path.join(UTT_DIR, name), Buffer.alloc(0));
+          if (buf.length) put(name, buf);
+          else if (fin) put(name, Buffer.alloc(0));
           log(`utt ${utt} seg ${seq}${fin ? ' FINAL' : ''}${cut && !fin ? ' cut=' + cut : ''}: ${buf.length}b`);
           send(200, { ok: true });
         } catch (e) { send(500, { error: String(e) }); }
@@ -405,8 +440,11 @@ function handler(req, res) {
       readBody(req, (buf) => {
         let body = {};
         try { body = JSON.parse(buf.toString('utf8')); } catch (_) { return send(400, { error: 'bad json' }); }
-        const sid = body.session_id || '';
-        const text = (body.text || '').trim();
+        const sid = typeof body.session_id === 'string' ? body.session_id : '';
+        const text = typeof body.text === 'string' ? plainTags(body.text.trim()) : '';
+        for (const k of ['utt', 'why', 'word']) if (typeof body[k] !== 'string') body[k] = '';
+        const utt = shortId(body.utt);
+        if (utt && taken.has(`${sid} ${utt}`)) { log(`uttdone ${utt}: repeat, already handled`); return send(200, { ok: true }); }
         const empty = !!body.empty;
         const cancelled = !!body.cancelled;   // v0.36: voice-cancel detected by the transcriber
         // v0.54: radio command (e.g. "switch to the second", "which sessions") recognised
@@ -424,14 +462,17 @@ function handler(req, res) {
           const q = inbox.get(sid);
           if (q) {
             if (managedChannels.has(sid) && q.length >= 50) return send(429, { error: 'Codex queue full' });
-            q.push({ text: kept, ts: Date.now() }); while (q.length > 50) q.shift();
-            if (managedChannels.has(sid) && !persistRadio()) { q.pop(); return send(503, { error: 'message not saved' }); }
+            // still queued after a relay restart: the phone is told again, the order is not doubled
+            const fresh = !(utt && q.some(m => m.utt === utt));
+            if (fresh) q.push({ text: kept, ts: Date.now(), ...(utt && { utt }) });
+            while (q.length > 50) q.shift();
+            if (managedChannels.has(sid) && !persistRadio()) { if (fresh) q.pop(); return send(503, { error: 'message not saved' }); }
             queued = true;
           }
           if (req.headers['x-claudio-diagnostic'] !== '1' && !/^codextest[0-9a-f]{32}$/.test(body.utt || '')) markOwnerAlive(); // exclude synthetic dictation
           const subs = sessions.get(sid);
           let n = 0;
-          if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[VOICE FROM PHONE] ${kept}`); n++; }
+          if (subs) for (const ws of subs) if (ws.readyState === 1) { ws.send(`[VOICE FROM PHONE] ${oneLine(kept)}`); n++; }
           log(`uttdone -> ${sid.slice(0, 8)}: ws ${n}, queued ${queued}, ${text.slice(0, 60)}`);
         }
         // v0.36: honest event types. utt_lost = text existed but was NOT routed anywhere
@@ -452,6 +493,7 @@ function handler(req, res) {
           // v0.37: "sent" into a queue nobody reads - the phone warns the user
           unread: type === 'utt_sent' && !readerFresh(sid),
         });
+        if (utt) take(`${sid} ${utt}`);
         send(200, { ok: true });
       });
       return;
@@ -465,7 +507,7 @@ function handler(req, res) {
       readBody(req, (buf) => {
         let body = {};
         try { body = JSON.parse(buf.toString('utf8')); } catch (_) {}
-        broadcastPhones({ type: 'utt_cut', utt: body.utt || '', session: body.session_id || '', ts: Date.now() });
+        broadcastPhones({ type: 'utt_cut', utt: shortId(body.utt), session: shortId(body.session_id), ts: Date.now() });
         send(200, { ok: true });
       });
       return;
@@ -474,7 +516,7 @@ function handler(req, res) {
       readBody(req, (buf) => {
         let body = {};
         try { body = JSON.parse(buf.toString('utf8')); } catch (_) {}
-        broadcastPhones({ type: 'utt_warn', utt: body.utt || '', session: body.session_id || '', ts: Date.now() });
+        broadcastPhones({ type: 'utt_warn', utt: shortId(body.utt), session: shortId(body.session_id), ts: Date.now() });
         send(200, { ok: true });
       });
       return;
@@ -516,7 +558,9 @@ function handler(req, res) {
       const f = path.join(AUDIO_DIR, path.basename(url.pathname));
       if (!fs.existsSync(f)) return send(404, { error: 'gone' });
       res.writeHead(200, { 'Content-Type': 'audio/ogg' });
-      fs.createReadStream(f).pipe(res);
+      // pruning may delete the file between the check and the read
+      // pipeline also closes the file when the phone drops the download
+      stream.pipeline(fs.createReadStream(f), res, () => {});
       return;
     }
 
@@ -529,6 +573,26 @@ function handler(req, res) {
       const sid = url.searchParams.get('session');
       if (!sid) return send(400, { error: 'need session' });
       lastConsume.set(sid, Date.now());
+      // `ack` = id of the last batch the listener has on its disk. A batch stays queued and is offered
+      // again under the same id until then: an answer that died on the way costs nothing.
+      const ack = url.searchParams.get('ack');
+      if (ack !== null && !managedChannels.has(sid)) {
+        let rest = inbox.get(sid) || [];
+        if (ack && rest.some(m => m.b === ack)) {
+          rest = rest.filter(m => m.b !== ack);
+          if (rest.length) inbox.set(sid, rest); else inbox.delete(sid);
+          log(`consume ${sid.slice(0, 8)}: batch ${ack} confirmed`);
+        }
+        const only = url.searchParams.get('only') === '1';
+        if (!only && rest.length && !rest[0].b) {
+          const b = crypto.randomBytes(8).toString('hex');
+          for (const m of rest) m.b = b;
+          log(`consume ${sid.slice(0, 8)}: offered ${rest.length} as ${b}`);
+        }
+        const q = only ? [] : rest.filter(m => m.b === rest[0].b);
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', ...(q.length && { 'X-Claudio-Batch': q[0].b }) });
+        return res.end(q.map(m => `[VOICE FROM PHONE] ${oneLine(m.text)}`).join('\n'));
+      }
       const q = inbox.get(sid) || [];
       inbox.delete(sid);
       if (managedChannels.has(sid) && !persistRadio()) { inbox.set(sid, q); return send(503, { error: 'queue not saved' }); }
@@ -543,7 +607,7 @@ function handler(req, res) {
         });
       }
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(q.map(m => `[VOICE FROM PHONE] ${m.text.replace(/\s*\n\s*/g, ' / ')}`).join('\n'));
+      res.end(q.map(m => `[VOICE FROM PHONE] ${oneLine(m.text)}`).join('\n'));
       if (q.length) log(`consume ${sid.slice(0, 8)}: drained ${q.length}`);
       return;
     }
@@ -566,7 +630,7 @@ function handler(req, res) {
       if (!ownerOfSid(fsid)) return send(400, { error: 'files only for hub- channels' });
       let fname = '';
       try { fname = Buffer.from((url.searchParams.get('nameb') || '').replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'); } catch (_) {}
-      fname = path.basename(fname || 'file').replace(/[\x00-\x1f]/g, '').slice(0, 120) || 'file';
+      fname = plainName(fname || 'file').slice(0, 120) || 'file';
       pruneHubFiles();
       let total = 0; for (const v of hubFiles.values()) total += v.size;
       return readBody(req, (buf) => {
@@ -637,6 +701,7 @@ if (CFG.tlsKey && CFG.tlsCert) {
 // successful 101-then-close (which would reset the client's reconnect backoff).
 const wss = new WebSocket.Server({
   server,
+  maxPayload: 1024 * 1024, // clients only listen here
   verifyClient: (info, cb) => {
     try {
       const url = new URL(info.req.url, 'http://x');
@@ -646,6 +711,7 @@ const wss = new WebSocket.Server({
   },
 });
 wss.on('connection', (ws, req) => {
+  ws.on('error', () => {}); // before any early return: an unhandled one stops the relay
   const url = new URL(req.url, 'http://x');
   if (!authOk(url)) { ws.close(4001, 'bad token'); return; }
   const role = url.searchParams.get('role');
@@ -670,7 +736,6 @@ wss.on('connection', (ws, req) => {
   } else {
     ws.close(4003, 'bad role');
   }
-  ws.on('error', () => {});
 });
 
 // Hourly hygiene: drop empty or stale (>24h) inbox queues.

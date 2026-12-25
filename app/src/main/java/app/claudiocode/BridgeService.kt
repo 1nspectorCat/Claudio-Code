@@ -306,7 +306,7 @@ class BridgeService : Service() {
     @Volatile private var scoStartedAt = 0L   // v0.39: маршрут SCO устаканивается ~1с — реплики ждут его
     private var scoWaitCount = 0      // v0.36: сколько циклов ждём SCO — чтобы отказ не был немым
     @Volatile private var micTypeDegraded = false  // v0.36: система не дала FGS-тип microphone из фона
-    private val unsent = ArrayDeque<String>()      // v0.36: неотправленные из-за сети сообщения — дошлём при связи
+    private val unsent = ArrayDeque<Triple<String, String, String>>()      // v0.36: неотправленные из-за сети сообщения — дошлём при связи
     @Volatile private var pendingUttAck = ""       // v0.36: ждём utt_sent/utt_empty от сервера (сторож)
     private var uttAckTimer: Runnable? = null
 
@@ -2600,9 +2600,9 @@ class BridgeService : Service() {
                     if (wasDown && announcedLink != true) { announcedLink = true; cue(tr("рация на связи", "radio online")); buzz(60) }
                     // v0.36: досылаем то, что не ушло из-за сети (send() больше не теряет текст)
                     while (unsent.isNotEmpty()) {
-                        val t = unsent.pollFirst() ?: break
+                        val (to, t, mid) = unsent.pollFirst() ?: break
                         LogBus.add(tr("досылаю сохранённое: ${t.take(50)}", "resending saved: ${t.take(50)}"))
-                        send(t, attempt = 1, began = 0L)   // v1.43: старый текст — не ответ на текущее
+                        send(t, attempt = 1, began = 0L, to = to, mid = mid)   // v1.43: старый текст — не ответ на текущее
                     }
                 }
             }
@@ -5673,15 +5673,22 @@ class BridgeService : Service() {
         return b
     }
 
-    private fun send(text: String, attempt: Int = 0, began: Long = takeDraftStart()) {
+    private fun send(text: String, attempt: Int = 0, began: Long = takeDraftStart(), to: String = "",
+                     mid: String = java.util.UUID.randomUUID().toString()) {   // the relay knows a repeat by mid and does not queue the order twice
         val sentAt = System.currentTimeMillis()
-        val sid = Cfg.replyTarget.ifEmpty { lastSession?.takeIf { !SessionBook.isMuted(it) } ?: "" }   // v1.61: never into a removed channel
+        // a repeat and a saved message keep their first target: another session may have spoken meanwhile
+        if (to.isNotEmpty() && SessionBook.isMuted(to)) {
+            LogBus.add(tr("сохранённое не отправлено: канал убран: ${text.take(60)}", "saved message not sent: channel removed: ${text.take(60)}"))
+            beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
+            return
+        }
+        val sid = to.ifEmpty { Cfg.replyTarget }.ifEmpty { lastSession?.takeIf { !SessionBook.isMuted(it) } ?: "" }   // v1.61: never into a removed channel
         val projLabel = SessionBook.all().firstOrNull { it.sid == sid }?.proj ?: lastProj
         if (sid.isEmpty()) {
             LogBus.add(tr("не знаю, в какую сессию отправлять (ещё не было озвучек)", "don't know which session to send to (no playback yet)"))
             return
         }
-        val body = JSONObject().put("session_id", sid).put("text", text).toString()
+        val body = JSONObject().put("session_id", sid).put("text", text).put("mid", mid).toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
         val req = Request.Builder()
             .url("${Cfg.url}/say?token=${Cfg.token}")
@@ -5693,10 +5700,10 @@ class BridgeService : Service() {
                     if (!alive) return@post
                     if (attempt == 0) {
                         LogBus.add(tr("отправка не удалась (${e.message?.take(30)}) — повтор через 3с", "send failed (${e.message?.take(30)}) — retry in 3s"))
-                        main.postDelayed({ if (alive) send(text, 1, began) }, 3000)
+                        main.postDelayed({ if (alive) send(text, 1, began, sid, mid) }, 3000)
                         return@post
                     }
-                    if (unsent.size < 10) unsent.addLast(text)
+                    if (unsent.size < 10) unsent.addLast(Triple(sid, text, mid))
                     beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
                     buzz(500)
                     cue(tr("не ушло, отправлю при связи", "not sent, will send when back online"))

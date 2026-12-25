@@ -70,6 +70,12 @@ you have already started dictating.
 Switching channels by voice ("which sessions", "switch to the second") is Russian-only for now;
 in English, pick the channel on the screen.
 
+**Agree on a code word.** The microphone hears everyone around you, and nothing in the app can tell
+your voice from another. At the computer, type to Claude something like: "the code word for voice
+is ...; remember it". The voice bridge skill asks Claude not to delete, overwrite, push, pay or
+send anything outside by voice without that word. It is a rule Claude follows, not a lock: keep
+Claude Code's own permission prompts on for such things.
+
 If you have nothing to say, just stay quiet: after 70 seconds without a word the microphone
 goes to sleep by itself.
 

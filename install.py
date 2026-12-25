@@ -29,8 +29,8 @@ WIN = os.name == "nt"
 VPY = os.path.join(VOICE, "venv", *(("Scripts", "python.exe") if WIN else ("bin", "python")))
 APK = "https://github.com/1nspectorCat/Claudio-Code/releases/latest"
 # The relay's only dependency; a pinned hash instead of requiring npm.
-WS_URL = "https://registry.npmjs.org/ws/-/ws-8.18.0.tgz"
-WS_SHA512 = "8VbfWfHLbbwu3+N6OKsOMpBdT4kXPDDB9cJk2bJ6mh9ucxdlnNvH1e+roYkKmN9Nxw2yjz7VzeO9oOz2zJ04Pw=="
+WS_URL = "https://registry.npmjs.org/ws/-/ws-8.23.4.tgz"
+WS_SHA512 = "fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw=="
 HOOK_FILES = ("voice/readback.py", "voice/relay_up.py")
 
 def die(msg):
@@ -151,8 +151,12 @@ def find_node():
 
 def install_ws():
     target = os.path.join(RELAY, "node_modules", "ws")
-    if os.path.exists(os.path.join(target, "package.json")):
-        return
+    pkg = os.path.join(target, "package.json")
+    try:
+        if "ws-%s.tgz" % read_json(pkg).get("version") in WS_URL:
+            return
+    except (OSError, ValueError):
+        pass                                # missing or damaged: install it
     tls = ssl.create_default_context()
     # python.org builds for macOS come without root certificates; edge-tts brings certifi
     tls.load_verify_locations(out([VPY, "-c", "import certifi;print(certifi.where())"]))
@@ -164,7 +168,8 @@ def install_ws():
     if base64.b64encode(hashlib.sha512(data).digest()).decode() != WS_SHA512:
         die("the downloaded ws package does not match its known hash")
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        for m in t.getmembers():
+        # package.json last: it is what marks the copy as complete
+        for m in sorted(t.getmembers(), key=lambda m: m.name == "package/package.json"):
             if m.isfile() and m.name.startswith("package/") and ".." not in m.name:
                 path = os.path.join(target, *m.name.split("/")[1:])
                 os.makedirs(os.path.dirname(path), exist_ok=True)

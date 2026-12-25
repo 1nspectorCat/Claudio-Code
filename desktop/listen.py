@@ -6,8 +6,8 @@
 Prints `VOICE_MSG <path>` (UTF-8 text file) and exits, so the background task ends and
 the session wakes up. The skill reads the file, deletes it and starts this again.
 
-- The relay hands a queue over once, so the text goes to a file first; a file nobody read
-  is printed again by the next run.
+- The relay keeps a batch of messages until this script confirms that it is on the disk (`ack`),
+  so an answer lost on the way is offered again. A file nobody read is printed by the next run.
 - A newer listener of the same session replaces the older one (nonce file): two of them
   would split the messages.
 - It exits by itself after a day, so a listener whose session died does not live forever.
@@ -24,6 +24,12 @@ def note(sid, what):
     with open(os.path.join(VOICE, "bridge_life.log"), "a", encoding="utf-8") as f:
         f.write("%s %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), sid, what))
 
+def save(path, text):
+    # A half-written file must never look like a message.
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
 def main():
     if len(sys.argv) != 2 or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", sys.argv[1]):
         sys.exit("usage: listen.py <session-id>")
@@ -37,8 +43,18 @@ def main():
     with open(nonce_file, "w") as f:
         f.write(nonce)
 
+    last_file = os.path.join(inbox, "last_%s" % sid)   # the last batch that reached the disk
+    try:
+        with open(last_file) as f:
+            last = f.read().strip()
+    except OSError:
+        last = ""
+
     left = sorted(glob.glob(os.path.join(inbox, "msg_%s_*.txt" % sid)))
     if left:
+        got = re.search(r"_([0-9a-f]{16})\.txt$", left[-1])
+        if got:                                     # stopped between the file and the note about it
+            save(last_file, got.group(1))
         for p in left:
             print("VOICE_MSG " + p.replace("\\", "/"), flush=True)
         return
@@ -56,8 +72,9 @@ def main():
                 print("REPLACED by a newer listener")
                 return
         try:
-            with urllib.request.urlopen(url, timeout=10, context=tls) as r:
+            with urllib.request.urlopen(url + "&ack=" + last, timeout=10, context=tls) as r:
                 text = r.read().decode("utf-8")
+                batch = r.headers.get("X-Claudio-Batch") or ""
             if failing:
                 note(sid, "relay is back")
                 failing = False
@@ -72,9 +89,18 @@ def main():
             time.sleep(5)
             continue
         if text.strip():
-            path = os.path.join(inbox, "msg_%s_%d.txt" % (sid, time.time_ns()))
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text + "\n")
+            known = re.fullmatch(r"[0-9a-f]{16}", batch)   # an older relay sends no batch id
+            with open(nonce_file) as f:
+                if known and f.read() != nonce:
+                    continue                        # not confirmed: the newer listener gets it
+            path = os.path.join(inbox, "msg_%s_%s.txt" % (sid, batch if known else time.time_ns()))
+            save(path, text + "\n")
+            if known:
+                save(last_file, batch)
+                try:                                # if this one is lost, the next run confirms it
+                    urllib.request.urlopen(url + "&only=1&ack=" + batch, timeout=10, context=tls).close()
+                except Exception:
+                    pass
             note(sid, "message")
             print("VOICE_MSG " + path.replace("\\", "/"), flush=True)
             return
