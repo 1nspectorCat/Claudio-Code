@@ -724,6 +724,12 @@ class MainActivity : AppCompatActivity() {
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             maxLines = 4
             contentDescription = tr("текст сообщения в открытый канал", "message text for the open channel")
+            // a cleared field ends the message: the same words typed anew are a new one, not a repeat
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) { if (s.isNullOrBlank()) typedId = "" to "" }
+            })
         }
         textSendBtn = tv("➤", 18f, cPlay).apply {
             gravity = Gravity.CENTER

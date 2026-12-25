@@ -9,6 +9,9 @@ keystore.properties
 .idea/
 __pycache__/
 server/config.json
+server/radio-state.json
+server/delivered.json
+server/*.tmp
 server/*.pem
 server/node_modules/
 server/audio/

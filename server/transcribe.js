@@ -232,7 +232,8 @@ function parseCmd(text) {
   // Слово ловим гибко (whisper коверкает его каждый раз: отбой/адбой/дебой/отой/а ты бой),
   // но живая речь не пройдёт: рядом с 'бой' в ней всегда есть значимые слова
   // ('отбой воздушной тревоги', 'морской бой', 'бой курантов').
-  const SLEEP_WORD = /^[а-яё]{1,3}(бой|бои)$|^(от|ад|ат|аб|об)ой$|^бо[йи]$/;
+  // A list, not "any letters + бой": «любой», «собой», «сбой», «забой» are speech, and a false hit erases the dictation.
+  const SLEEP_WORD = /^(?!обои$)([оаэ][тдпб]?|[дт][еэ]|[тд])бо[йи]$|^(от|ад|ат|аб|об)ой$|^бо[йи]$/;
   if (w.length <= 4 && w.some((x) => SLEEP_WORD.test(x)) &&
       w.every((x) => FILLER.test(x) || SLEEP_WORD.test(x))) return { cmd: 'sleep' };
   if (w.length <= 4 && w.some((x) => /^бой$/.test(x)) &&

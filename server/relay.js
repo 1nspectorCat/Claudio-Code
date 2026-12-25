@@ -57,6 +57,19 @@ const oneLine = s => s.split(/[\n\r\v\f\u0085\u2028\u2029]+/).map(p => p.trim())
 // A sender that lost our answer repeats the request: the same order must not be queued twice.
 const taken = new Set();
 const take = key => { taken.add(key); if (taken.size > 500) taken.delete(taken.values().next().value); };
+// What a session has already received survives a restart. A message that is only queued does not go to this
+// file: the queue may be lost with the process, and then its repeat is the only copy.
+const DONE_STATE = path.join(DIR, 'delivered.json');
+let done = [];
+try { done = JSON.parse(fs.readFileSync(DONE_STATE, 'utf8')).filter(k => typeof k === 'string').slice(-500); } catch (_) { done = []; }
+done.forEach(take);
+const settle = (sid, msgs) => {
+  const keys = msgs.flatMap(m => [m.mid, m.utt]).filter(Boolean).map(id => `${sid} ${id}`);
+  if (!keys.length) return;
+  done = done.concat(keys).slice(-500);
+  try { fs.writeFileSync(DONE_STATE + '.tmp', JSON.stringify(done), { mode: 0o600 }); fs.renameSync(DONE_STATE + '.tmp', DONE_STATE); }
+  catch (e) { log(`delivered ids not saved: ${e.message}`); }
+};
 
 // Only the relay writes these tags: inside a message they would pass for another line of the owner.
 const plainTags = s => s.replace(/\[(?=\s*(?:голос\s+с|файл\s+с|система\s+рац|voice\s+from))/giu, '(');
@@ -312,6 +325,7 @@ function handler(req, res) {
           if (after.length) inbox.set(sid, after); else inbox.delete(sid);
           lastConsume.set(sid, Date.now());
           if (!persistRadio()) { inbox.set(sid, before); return send(503, { error: 'ACK not saved' }); }
+          settle(sid, before.filter(m => ids.has(m.id)));
           return send(200, { ok: true, acknowledged: before.length - after.length });
         }
         if (url.pathname === '/channel/drop') {
@@ -494,6 +508,7 @@ function handler(req, res) {
           unread: type === 'utt_sent' && !readerFresh(sid),
         });
         if (utt) take(`${sid} ${utt}`);
+        if (utt && !queued && type !== 'utt_lost') settle(sid, [{ utt }]);
         send(200, { ok: true });
       });
       return;
@@ -579,6 +594,7 @@ function handler(req, res) {
       if (ack !== null && !managedChannels.has(sid)) {
         let rest = inbox.get(sid) || [];
         if (ack && rest.some(m => m.b === ack)) {
+          settle(sid, rest.filter(m => m.b === ack));
           rest = rest.filter(m => m.b !== ack);
           if (rest.length) inbox.set(sid, rest); else inbox.delete(sid);
           log(`consume ${sid.slice(0, 8)}: batch ${ack} confirmed`);
@@ -603,7 +619,7 @@ function handler(req, res) {
             inbox.set(sid, q.concat(cur).slice(-50));
             if (managedChannels.has(sid)) persistRadio();
             log(`consume ${sid.slice(0, 8)}: aborted, restored ${q.length}`);
-          }
+          } else settle(sid, q);
         });
       }
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
