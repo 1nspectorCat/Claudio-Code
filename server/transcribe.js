@@ -394,7 +394,7 @@ async function finalize(utt, st, why, sleep) {
   let cmd = null;
   if (text && why !== 'cancelled' && st.appV >= 54) {
     // «Отбой» as a phrase of its own erases the whole draft, not only a draft that consists of it.
-    cmd = sleep || parseCmd(text);
+    cmd = sleep || (st.sleepText ? null : parseCmd(text));
     if (cmd) {
       log(`utt ${utt}: КОМАНДА РАЦИИ ${JSON.stringify(cmd)} из "${text}" — в сессию не отправляю`);
       cmd.src = text;   // телефон покажет в журнале, что именно было съедено командой
@@ -435,7 +435,7 @@ async function ship(utt, st) {
   // A follow-up has no phone side that drops the speech after a voice cancel: that speech is the next message.
   const drop = why === 'cancelled' && !st.orphan;
   // A piece spoken before the command and arriving after it was taken back too.
-  markDone(utt, st, drop, why === 'cancelled' || why === 'cmd' ? Math.max(-1, ...st.parts.keys()) : -1);
+  markDone(utt, st, drop, why === 'cancelled' || (st.payload.cmd && st.payload.cmd.cmd === 'sleep') ? Math.max(-1, ...st.parts.keys()) : st.erasedTo);
   cleanup(utt, drop ? null : st.doneSeqs);
 }
 
@@ -572,6 +572,7 @@ async function tick() {
               log(`utt ${utt} seg ${seq}: EMPTY — loudness mean ${mean} dB, max ${max} dB, engine raw ${JSON.stringify(String(raw).slice(0, 60))}; kept empty_keep/${utt}_${seq}.wav`);
             } catch (e) { log(`utt ${utt} seg ${seq}: empty-keep failed ${e.message}`); }
           }
+          if (text && st.sleepCmd && seq > st.sleepAt) { st.sleepCmd = null; st.sleepText = true; }
           if (text) { st.parts.set(seq, text); st.text = spoken(st); st.warned = false; }
           else st.empties.set(seq, (size / 32000) * 1000);   // сек звука без слов -> мс
           st.emptyMs = trailingSilence(st);
@@ -596,7 +597,7 @@ async function tick() {
             } else st.sendWord = st.sendPend.word;
             st.sendPend = null;
           }
-          if (st.cutPend && st.cutPend.cmd && !segText) st.sleepCmd = st.cutPend.cmd;
+          if (st.cutPend && st.cutPend.cmd) { if (segText) st.sleepText = true; else { st.sleepCmd = st.cutPend.cmd; st.sleepAt = st.cutPend.seq; } }
           st.cutPend = null;
           continue;
         }
@@ -616,8 +617,10 @@ async function tick() {
         // hear utt_cancelled and would silently lose everything after it)
         // In a piece cut by its length the word may be the middle of a sentence: like the send word, it waits for the next piece.
         const held = st.cutPend; st.cutPend = null;
+        if (held && held.cmd && segText) st.sleepText = true;
         const hold = cmd => {
-          if (!cut || !segText || st.finalSeen) return false;
+          if (!cut || !segText) return false;
+          if (st.finalSeen) { if (cmd) { st.sleepCmd = cmd; st.sleepAt = seq; } return true; }
           st.cutPend = { seq, cmd, word: segText, deadline: Date.now() + (cut === 'probe' ? SEND_WAIT_PROBE : SEND_WAIT_LEN) };
           st.sendPend = null;
           relayPost('/uttcut', { utt, session_id: st.session });
@@ -634,7 +637,7 @@ async function tick() {
           // v1.02 (боевое: «Отбой Отбой» не сработал, потому что НАКОПЛЕННЫЙ текст был уже
           // длиннее четырёх слов). Проверяем и последний сегмент отдельно: команда почти
           // всегда произносится одной короткой фразой после паузы.
-          const midCmd = parseCmd(st.text) || parseCmd(segText) || (!segText && held && held.cmd);
+          const midCmd = (!st.sleepText && parseCmd(st.text)) || parseCmd(segText) || (!segText && held && held.cmd);
           if (midCmd && midCmd.cmd === 'sleep') {
             if (hold(midCmd)) continue;
             log(`utt ${utt}: КОМАНДА «отбой» в потоке из "${st.text.slice(0, 40)}" — закрываю`);
