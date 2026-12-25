@@ -66,6 +66,7 @@ done.forEach(take);
 const settle = (sid, msgs) => {
   const keys = msgs.flatMap(m => [m.mid, m.utt]).filter(Boolean).map(id => `${sid} ${id}`);
   if (!keys.length) return;
+  keys.forEach(take); // a queue restored from disk is not in `taken` yet
   done = done.concat(keys).slice(-500);
   try { fs.writeFileSync(DONE_STATE + '.tmp', JSON.stringify(done), { mode: 0o600 }); fs.renameSync(DONE_STATE + '.tmp', DONE_STATE); }
   catch (e) { log(`delivered ids not saved: ${e.message}`); }
