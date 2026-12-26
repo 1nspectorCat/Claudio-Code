@@ -185,6 +185,15 @@ class BridgeService : Service() {
     // v1.71 (owner 21.12: "it repeats messages, at once or a round later"): the same part can wait in
     // several queues (reconnect backlog, round, live). Audio paths that already sounded; main thread only.
     private val playedAudio = LinkedHashSet<String>()
+    private var playedTs = 0L   // v1.74: newest server ts that was really heard
+    // v1.74: downloaded parts whose sound has not ended yet (playing, paused, waiting for headphones).
+    // They count as heard at the end of the sound or when the owner stops it, not at the download.
+    private val unheard = LinkedHashMap<File, JSONObject>()
+    private var loading: JSONObject? = null   // the part being downloaded now, one at a time
+    private var lossCued = false              // the failure was already spoken; reset by the next sound
+    private var roundSounded = false          // something of the current round step has sounded
+    // who spoke before the message that is still downloading; back to them if it never sounds
+    private var speakerBefore: ReplayPrev? = null
     private val fileQueue = ArrayDeque<File>()         // local replay files
     private var player: MediaPlayer? = null
     @Volatile private var playing = false    // v0.36: читается из recorder-потока — volatile
@@ -489,6 +498,10 @@ class BridgeService : Service() {
         registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         val prefs = getSharedPreferences("bridge", MODE_PRIVATE)
         lastEventTs = prefs.getLong("lastPlayedTs", 0L)
+        playedTs = lastEventTs
+        // v1.74: the catch-up floor may now sit below parts already heard — remember them across restarts
+        prefs.getString("playedAudio", "").orEmpty().split("\n").filter { it.isNotEmpty() }.forEach { playedAudio.add(it) }
+        prefs.getString("skippedMsgs", "").orEmpty().split("\n").filter { it.isNotEmpty() }.forEach { skippedMsgIds.addLast(it) }
         lastSession = prefs.getString("lastSession", null)
         // штамп ручного выбора живёт в памяти и умирает с сервисом (а рестарт бывает от
         // сохранения настроек до OEM-киллера) — даём восстановленному закреплению те же 3 минуты
@@ -1799,7 +1812,7 @@ class BridgeService : Service() {
     // available through "replay last".
     // v0.10 (слово юзера «хочу прервать озвучку и сразу начать диктовать»): thenListen сразу
     // поднимает микрофон — без второго нажатия. Пауза на устаканивание маршрута A2DP→SCO.
-    fun stopPlayback(thenListen: Boolean = false) {
+    fun stopPlayback(thenListen: Boolean = false, silenceTail: Boolean = true) {
         cueHold = false
         touchUser()
         playGen++   // v0.36: убить отложенные продолжения (докачка, routeWait) — иначе зомби-озвучка
@@ -1807,6 +1820,17 @@ class BridgeService : Service() {
         try { player?.release() } catch (_: Exception) {}
         player = null
         currentFile = null
+        // stopped by hand = done with: the parts at hand and the rest of the same message must not
+        // come back after a restart. Other messages in the queue were never offered, they may.
+        val stopped = unheard.values.toList() + listOfNotNull(loading)
+        unheard.clear()
+        loading = null
+        val rest = playQueue.filter { q -> stopped.any { sameMessage(it, q) } }
+        playQueue.removeAll(rest)
+        for (o in stopped + rest) heard(o)
+        if (silenceTail && stopped.count { skipTail(it) } > 0) saveSkipped()   // parts still on their way stay silent too
+        val stepLost = !roundSounded && stopped.any { it.optBoolean("round") && it.optString("session") == roundSid }
+        restoreSpeaker()
         paused = false
         flushCueQueue()      // v1.13: см. resumePlayback — иначе отложенное молчит вечно
         currentSid = null
@@ -1814,7 +1838,7 @@ class BridgeService : Service() {
         fileQueue.clear()
         roundHeld.clear()
         // v1.51: шаг круга выброшен, не прозвучав, — ответа на него не будет
-        if (roundSid != null && roundStepTs == 0L) {
+        if (roundSid != null && (roundStepTs == 0L || stepLost)) {
             roundSid = null; roundQueue.clear(); roundTotal = 0
             LogBus.add(tr("круг прерван остановкой", "round interrupted by stop"))
         }
@@ -2033,7 +2057,10 @@ class BridgeService : Service() {
                 (uttSpeechMs + segLiveMs > 600 || (recThread != null && System.currentTimeMillis() - lastVoiceTs < 2500)))
 
     // Restarting the service now would lose these words.
-    fun hasUnsentWords() = speechInFlight() || unsent.isNotEmpty()
+    fun hasUnsentWords() = speechInFlight() || unsent.isNotEmpty() || onTheWay.isNotEmpty()
+
+    // v1.74: ids of messages the relay has not answered yet, the pause before the repeat included (main thread)
+    private val onTheWay = HashSet<String>()
 
     @Volatile private var pendingTargetSid: String? = null
     private var pendingTargetListen = false
@@ -2379,7 +2406,7 @@ class BridgeService : Service() {
     fun playFrom(sid: String, proj: String, items: List<Pair<String, Long>>,
                  text: String = "", keepTarget: Boolean = true, round: Boolean = false) {
         if (items.isEmpty()) return
-        if (!round) stopPlayback()
+        if (!round) stopPlayback(silenceTail = false)   // opening another message is not a stop
         val sel = ++chosenSel
         chosenTotal = items.size; chosenOk = 0; chosenFail = 0; chosenText = text
         val evs = items.map { (ap, ts) ->
@@ -2396,7 +2423,7 @@ class BridgeService : Service() {
     // Релей хранит только свежие файлы, лента помнит старые сообщения дольше. Все части выбранного
     // не скачались — одна фраза (или текст сообщения, если он есть), и микрофон НЕ поднимаем:
     // юзер просил послушать, а не говорить. Возвращает true, если провал выбранного обработан.
-    private fun chosenPartDone(o: JSONObject, ok: Boolean): Boolean {
+    private fun chosenPartDone(o: JSONObject, ok: Boolean, deleted: Boolean = true): Boolean {
         val sel = o.optInt("sel", 0)
         if (sel == 0 || sel != chosenSel) return false
         if (ok) chosenOk++ else chosenFail++
@@ -2420,9 +2447,11 @@ class BridgeService : Service() {
             getSharedPreferences("bridge", MODE_PRIVATE).edit().putString("lastSession", lastSession).apply()
         }
         replayPrev = null
-        LogBus.add(tr("звук выбранного на релее уже удалён", "the selection's audio is gone from the relay") +
+        LogBus.add((if (deleted) tr("звук выбранного на релее уже удалён", "the selection's audio is gone from the relay")
+            else tr("звук выбранного не скачался", "the selection's audio did not download")) +
             (if (t.isNotEmpty()) tr(" — читаю текст", " — reading the text") else ""))
-        val gone = tr("звук этого сообщения уже удалён", "this message's audio is gone")
+        val gone = if (deleted) tr("звук этого сообщения уже удалён", "this message's audio is gone")
+            else tr("звук этого сообщения не скачался", "this message's audio did not download")
         say(if (t.isNotEmpty()) gone + tr(", читаю текст. ", ", reading the text. ") + t.take(400) else gone)
         // v1.51: шаг круга без звука — ответа на него не будет, круг идёт дальше
         if (o.optBoolean("round")) { val cur = roundSid; main.postDelayed({ if (alive && roundSid == cur) roundNext() }, 4000L + t.take(400).length * 70L) }
@@ -2673,7 +2702,7 @@ class BridgeService : Service() {
                     val ap = ev.optString("audio")
                     if (ap.isNotEmpty() && playQueue.any { it.optString("audio") == ap }) continue
                     if (ap.isNotEmpty() && heldQueue.any { it.optString("audio") == ap }) continue
-                    if (ap.isNotEmpty() && (ap in playedAudio || roundHeld.any { it.optString("audio") == ap })) continue
+                    if (ap.isNotEmpty() && (sounded(ap) || roundHeld.any { it.optString("audio") == ap })) continue
                     heldQueue.addLast(ev)   // v0.49: ждёт команды, микрофон не блокирует
                     added++
                 }
@@ -3175,6 +3204,12 @@ class BridgeService : Service() {
     // было некогда). Круг пропускает зазор между своими шагами и после тишины (currentSid == null:
     // иначе первый шаг звал бы «ответь» давно молчавшему каналу), но не встык за живым ответом.
     private var lastPlayedRound = false
+    // v1.74 (field 24.12 20:10): a live answer sounded inside the round, outside its step, and has not
+    // been answered or skipped. The queue ran empty after it (currentSid == null), and the next step
+    // took that for silence and played back-to-back.
+    private var liveInRound = false
+    private var playingKept = false   // v1.74: an on-screen replay sounds: it is not the channel's round step
+    private var gapSince = 0L
     // v0.81 (боевое: «говорит „ответь такому-то“, хотя я ему уже ответил»): зазор нужен
     // ТОЛЬКО пока ответа от юзера не было. Раньше эту роль играл micAsleep, но он гаснет
     // при первом же пробуждении микрофона — и приглашение звучало снова, впустую.
@@ -3230,6 +3265,7 @@ class BridgeService : Service() {
     }
 
     private fun playNext() {
+        if (loading != null) return   // v1.74: its callback starts it and then calls here again
         if (paused) return   // v0.9: в паузе ничего не запускаем поверх — продолжение только кнопкой
         // v0.5.3 (слово юзера: «ответ на первое включается, пока я диктую второе»): если идёт диктовка
         // с непустым черновиком — ответ ЖДЁТ в очереди и заиграет после отправки/отмены (send/cancel
@@ -3430,7 +3466,7 @@ class BridgeService : Service() {
         val keepTgt = o.optBoolean("keepTarget", false)
         if (boundarySuppress) {
             boundarySuppress = false
-        } else if (!keepTgt && !(o.optBoolean("round") && (lastPlayedRound || currentSid == null)) && !dictHold && !moreOfCurrent && msgDone && !answeredCurrent &&
+        } else if (!keepTgt && !(o.optBoolean("round") && (lastPlayedRound || (currentSid == null && !liveInRound))) && !dictHold && !moreOfCurrent && msgDone && !answeredCurrent &&
             // v0.90.1 (боевое: «ответил, отправил — а он говорит „ответь сессии X“,
             // потом „отправлено“, потом „слушаю…“ — всё в кашу»): сервер подтверждает
             // отправку 2-3 секунды, и в это окно зазор считал, что ответа ещё не было.
@@ -3440,6 +3476,7 @@ class BridgeService : Service() {
             val now = System.currentTimeMillis()
             if (boundarySid != nextSid) {
                 boundarySid = nextSid
+                gapSince = now
                 // v1.59 (слово юзера 31.10: «сессия X говорит, потом сразу Y, и так бесконечно»):
                 // зазор больше не истекает сам. Следующий канал включают только ответ (sleepAfterSend),
                 // правая кнопка («дальше», skipWait), экранное «слушать» или сброс очереди.
@@ -3504,12 +3541,16 @@ class BridgeService : Service() {
             LogBus.add(tr("встык без зазора → «${o.optString("proj")}»: dictHold=$dictHold answered=$answeredCurrent ack=${uttAckTimer != null} fin=$finalizeReq parts=$lastPartNum/$lastPartsTotal round=${o.optBoolean("round")}", "back-to-back, no gap → '${o.optString("proj")}': dictHold=$dictHold answered=$answeredCurrent ack=${uttAckTimer != null} fin=$finalizeReq parts=$lastPartNum/$lastPartsTotal round=${o.optBoolean("round")}"))
         boundarySid = null
         lastPlayedRound = o.optBoolean("round")
+        playingKept = keepTgt
+        if (!keepTgt) liveInRound = roundSid != null && !lastPlayedRound
         playQueue.remove(o)
         playing = true
         stopListening() // half-duplex: never transcribe our own playback
         // v1.51: шаг круга зазвучал — отсюда отсчёт «ответил ли юзер этому шагу»
         if (o.optBoolean("round") && o.optString("session") == roundSid && roundStepTs == 0L) { roundStepTs = System.currentTimeMillis(); roundMicLowered = false }
         if (!keepTgt) {
+            speakerBefore = if (o.optString("session") == lastSession) null
+                else ReplayPrev(lastSession, Cfg.replyTarget, manualPinTs, speakerStartTs, answeredCurrent, lastProj)
             answeredCurrent = false   // играет новое сообщение — ответа на него ещё не было
             // новое сообщение (не очередная часть того же) — заговорил новый «последний говоривший»
             if (o.optString("session") != lastSession || o.optInt("part", 1) <= 1)
@@ -3517,6 +3558,7 @@ class BridgeService : Service() {
             lastSession = o.optString("session")
             markWaiting(lastSession ?: "")   // v1.66
         } else {
+            speakerBefore = null
             // v1.46 (слово юзера: «включил сообщение на экране X — значит отвечаю X, и после ухода
             // с экрана тоже»). v1.43 держала переслушанное в стороне от адресата — это и увозило
             // ответ в прежнюю сессию. Теперь переслушанное = последний слышанный: lastSession и
@@ -3560,13 +3602,11 @@ class BridgeService : Service() {
         val ts = o.optLong("ts")
         if (ts > 0) {
             lastEventTs = maxOf(lastEventTs, ts)
-            val prefs = getSharedPreferences("bridge", MODE_PRIVATE)
-            val heardKey = "heard_" + currentSid.orEmpty()
-            prefs.edit()
-                .putLong("lastPlayedTs", lastEventTs)
+            // v1.74: "played" and "heard" are written in heard(), at the end of the sound: a part
+            // whose sound never arrived used to be marked heard and was lost for good (audit 24.12)
+            getSharedPreferences("bridge", MODE_PRIVATE).edit()
                 .putString("lastSession", lastSession)
                 .putString("lastProj", lastProj)
-                .putLong(heardKey, maxOf(prefs.getLong(heardKey, 0L), ts))
                 .apply()
         }
 
@@ -3581,14 +3621,17 @@ class BridgeService : Service() {
         if (announce) { announcedProj = proj; announcedMsgId = mid }
 
         val audioUrl = Cfg.url + o.optString("audio") + "?token=" + Cfg.token
+        loading = o
         val gen = playGen   // v0.36: докачка старше стопа не имеет права трогать плеер
         Thread {
             var f: File? = null
             var attempt = 0
+            var code = 0
             while (f == null) {
                 try {
                     val req = Request.Builder().url(audioUrl).build()
                     http.newCall(req).execute().use { resp ->
+                        code = resp.code
                         if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                         partSeq += 1
                         val out = File(cacheDir, "part_$partSeq.ogg")
@@ -3598,17 +3641,28 @@ class BridgeService : Service() {
                         f = out
                     }
                 } catch (e: Exception) {
-                    if (++attempt >= 2) {
+                    if (e !is IOException || e.message?.startsWith("HTTP ") != true) code = 0
+                    if (Delivery.audioRetry(code, ++attempt)) {
+                        try { Thread.sleep(1000L * attempt) } catch (_: InterruptedException) {}
+                    } else {
+                        val gone = code == 404
                         main.post {
                             if (!alive) return@post
                             LogBus.add(tr("ошибка загрузки звука: ${e.message}", "audio load error: ${e.message}"))
                             if (gen == playGen) {
+                                loading = null
+                                // v1.74: the part is not dropped — it waits for «слушать» and for the next
+                                // launch; a file the relay no longer has (404) is not worth keeping
+                                if (!gone) keepForLater(o)
+                                restoreSpeaker()
+                                if (announce) announcedMsgId = null   // its name has not sounded either
                                 // v1.43: весь выбранный звук удалён — фраза вместо тишины, и пустая
                                 // очередь не поднимет микрофон (noAutoWakeUntil) и не пискнет
-                                if (chosenPartDone(o, false) && playQueue.isEmpty()) {
+                                if (chosenPartDone(o, false, gone) && playQueue.isEmpty()) {
                                     playing = false
                                     abandonFocusAfterCues(0)
                                 }
+                                if (!o.has("sel")) roundStepSilent(o)   // "sel" is handled in chosenPartDone
                                 playNext()
                             }
                         }
@@ -3621,13 +3675,90 @@ class BridgeService : Service() {
                 if (!alive) return@post
                 if (gen != playGen) return@post   // за время докачки нажали «стоп» — часть не играем
                 chosenPartDone(o, true)
-                markPlayed(o.optString("audio"))
+                loading = null
+                if (!paused) playing = true   // headphones may have dropped out and returned meanwhile
+                unheard[file] = o
                 batch.add(file)
                 pruneCache()
                 if (announce) speakThenPlay(proj, file, gen) else playFile(file, gen = gen)
             }
         }.start()
     }
+
+    // The part has sounded to its end, or the owner stopped it.
+    private fun heard(f: File) { unheard.remove(f)?.let { heard(it) } }   // absent = a local replay, already counted
+
+    private fun heard(o: JSONObject) {
+        markPlayed(o.optString("audio"))
+        val ts = o.optLong("ts")
+        if (ts <= 0) return
+        playedTs = maxOf(playedTs, ts)
+        val waiting = (playQueue + heldQueue + roundHeld + unheard.values)
+            .filter { !it.has("sel") || it.optBoolean("round") }   // an old message replayed from the feed waits for nothing
+            .map { it.optLong("ts") }
+        val prefs = getSharedPreferences("bridge", MODE_PRIVATE)
+        val heardKey = "heard_" + o.optString("session")
+        prefs.edit()
+            .putLong("lastPlayedTs", Delivery.floor(playedTs, waiting))
+            .putLong(heardKey, maxOf(prefs.getLong(heardKey, 0L), ts))
+            .putString("playedAudio", playedAudio.toList().takeLast(60).joinToString("\n"))
+            .apply()
+    }
+
+    // The player refused the file or died in the middle: the part waits for «слушать» once more.
+    // A second refusal means the file itself is bad — counted as done, or it would wait forever.
+    private fun playerFailed(f: File) {
+        val o = unheard[f] ?: return
+        if (o.optBoolean("refused")) heard(f)
+        else { unheard.remove(f); keepForLater(o.put("refused", true)) }
+        restoreSpeaker()
+        roundStepSilent(o)
+    }
+
+    // None of the round step sounded and nothing of it is left: there is nothing to reply to.
+    private fun roundStepSilent(o: JSONObject) {
+        if (o.optBoolean("round") && !roundSounded && o.optString("session") == roundSid &&
+            playQueue.none { it.optBoolean("round") && it.optString("session") == roundSid }) roundNext()
+    }
+
+    private fun sameMessage(a: JSONObject, b: JSONObject) =
+        if (a.has("sel") || b.has("sel")) a.optInt("sel") == b.optInt("sel")
+        else a.optString("msgid").isNotEmpty() && a.optString("msgid") == b.optString("msgid") &&
+            a.optString("session") == b.optString("session")
+
+    private fun keepForLater(failed: JSONObject) {
+        val ap = failed.optString("audio")
+        // chosen from the feed by hand: the message stays on the screen and is one tap away
+        if (failed.has("sel") && !failed.optBoolean("round")) return
+        if (ap.isEmpty() || sounded(ap) || heldQueue.any { it.optString("audio") == ap }) return
+        val o = JSONObject(failed.toString())
+        for (k in listOf("pick", "round", "sel", "keepTarget")) o.remove(k)
+        o.put("parts", o.optInt("part", 1))   // it will play alone: no waiting for a tail already heard
+        heldQueue.addLast(o)
+        LogBus.add(tr("часть отложена — «слушать» включит её снова", "part kept — “listen” will play it again"))
+        buzz(140)
+        if (!lossCued && !failed.has("sel")) {   // a chosen message has its own phrase
+            lossCued = true
+            cue(tr("сообщение не проигралось, отложено", "a message did not play, kept for later"))
+        }
+        updateNotification()
+    }
+
+    // The message never sounded: the owner still answers the one heard before it.
+    private fun restoreSpeaker() {
+        val prev = speakerBefore ?: return
+        speakerBefore = null
+        if (speechInFlight()) return   // segments read the target when they leave, do not move it under them
+        lastSession = prev.session
+        lastProj = prev.proj
+        speakerStartTs = prev.speakerTs
+        answeredCurrent = prev.answered
+        lastAnnouncedTarget = null
+        getSharedPreferences("bridge", MODE_PRIVATE).edit()
+            .putString("lastSession", lastSession).putString("lastProj", lastProj).apply()
+    }
+
+    private fun sounded(audio: String) = audio in playedAudio || unheard.values.any { it.optString("audio") == audio }
 
     private fun markPlayed(audio: String) {
         if (audio.isEmpty()) return
@@ -3639,7 +3770,7 @@ class BridgeService : Service() {
     // on the screen ("sel", "pick") and round steps taken from the relay history ("sel") always play.
     private fun dropPlayedCopies() {
         val n = playQueue.size
-        playQueue.removeAll { !it.has("sel") && !it.optBoolean("pick") && it.optString("audio") in playedAudio }
+        playQueue.removeAll { !it.has("sel") && !it.optBoolean("pick") && sounded(it.optString("audio")) }
         if (playQueue.size < n) LogBus.add(tr("повтор не играю: ${n - playQueue.size} ч. уже звучали", "not repeating: ${n - playQueue.size} parts already played"))
     }
 
@@ -3765,6 +3896,7 @@ class BridgeService : Service() {
                             return@post
                         }
                         currentFile = null
+                        heard(f)
                         playNext()
                     }
                 }
@@ -3772,7 +3904,7 @@ class BridgeService : Service() {
                     lastPlaybackEndTs = System.currentTimeMillis()   // v1.70: a part that died mid-play also ends playback
                     LogBus.add(tr("ошибка плеера $w/$e", "player error $w/$e"))
                     main.post {
-                        if (alive) { currentFile = null; playNext() }
+                        if (alive) { currentFile = null; playerFailed(f); playNext() }
                     }
                     true
                 }
@@ -3780,6 +3912,10 @@ class BridgeService : Service() {
                 if (seekTo > 0) try { seekTo(seekTo) } catch (_: Exception) {}   // v0.29: продолжение с паузы
                 setVolume(0f, 0f)     // v0.27: без этого первый слог бьёт по уху на полной громкости
                 start()
+                // the sound is really there: from now on the reply belongs to this session
+                speakerBefore = null
+                lossCued = false
+                unheard[f]?.let { if (it.optBoolean("round") && it.optString("session") == roundSid) roundSounded = true }
                 // v1.15: ожидание реплики у kickPlayback ограничено 3с — если фраза ещё
                 // звучит, новая часть сразу встаёт на удержание с нуля и ждёт её конца
                 if (cueHold || cuePlayer != null || liveCueActive()) {   // ttsSpeaking гаснет от живого объявления, а файловая фраза ещё звучит
@@ -3801,7 +3937,7 @@ class BridgeService : Service() {
         } catch (e: Exception) {
             LogBus.add(tr("плеер не стартовал: ${e.message}", "player did not start: ${e.message}"))
             currentFile = null
-            main.post { if (alive) playNext() }
+            main.post { if (alive) { playerFailed(f); playNext() } }
         }
     }
 
@@ -4541,20 +4677,10 @@ class BridgeService : Service() {
                 if (!part) awaitSendCueUntil = System.currentTimeMillis() + 6000
             }
         }
-        http.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                main.post { if (alive) LogBus.add(tr("сегмент не ушёл (", "segment not sent (") + (e.message?.take(30) ?: "?") + tr(") — повтор через 3с", ") — retry in 3s")) }
-                main.postDelayed({
-                    http.newCall(req).enqueue(object : Callback {
-                        override fun onFailure(c: Call, e2: IOException) {
-                            main.post { if (alive) { LogBus.add(tr("сегмент ПОТЕРЯН: ", "segment LOST: ") + (e2.message?.take(40) ?: "?")); buzz(300) } }
-                        }
-                        override fun onResponse(c: Call, r: Response) { r.close() }
-                    })
-                }, 3000)
-            }
-            override fun onResponse(call: Call, response: Response) { response.close() }
-        })
+        // v1.74: a relay answer other than 2xx used to count as delivered (audit 24.12)
+        Delivery.postSeg(http, req, { ms, run -> main.postDelayed({ run() }, ms) },
+            { why -> main.post { if (alive) LogBus.add(tr("сегмент не ушёл (", "segment not sent (") + why.take(30) + tr(") — повтор через 3с", ") — retry in 3s")) } },
+            { why -> main.post { if (alive) { LogBus.add(tr("сегмент ПОТЕРЯН: ", "segment LOST: ") + why); buzz(300) } } })
     }
 
     private fun postCancel(u: String) {
@@ -4756,7 +4882,7 @@ class BridgeService : Service() {
     // v0.49: накопленное при подключении лежит в heldQueue и ждёт явной команды.
     // Возврат true = было что проиграть, в сеть за историей идти не нужно.
     fun playHeld(): Boolean {
-        heldQueue.removeAll { it.optString("audio") in playedAudio }   // heard meanwhile another way
+        heldQueue.removeAll { sounded(it.optString("audio")) }   // heard meanwhile another way
         if (heldQueue.isEmpty()) return false
         val n = heldQueue.size
         while (heldQueue.isNotEmpty()) playQueue.addLast(heldQueue.removeFirst())
@@ -4913,19 +5039,26 @@ class BridgeService : Service() {
         return true
     }
 
+    private fun skipTail(o: JSONObject): Boolean {
+        // ключ с sid: msgid генерится в каждой сессии независимо (миллисекунды),
+        // и две сессии могут выдать одинаковый — пропуск одной глушил бы чужое
+        val mid = o.optString("msgid")
+        val key = o.optString("session") + "|" + mid
+        if (mid.isEmpty() || skippedMsgIds.contains(key)) return false
+        skippedMsgIds.addLast(key)
+        while (skippedMsgIds.size > 50) skippedMsgIds.removeFirst()
+        return true
+    }
+
+    private fun saveSkipped() = getSharedPreferences("bridge", MODE_PRIVATE).edit()
+        .putString("skippedMsgs", skippedMsgIds.joinToString("\n")).apply()
+
     fun dropHeldFor(sid: String): Int {
         val keep = heldQueue.filter { it.optString("session") != sid }
         val n = heldQueue.size - keep.size
         // хвосты выброшенных сообщений не должны прилететь следом и заиграть
-        for (o in heldQueue) if (o.optString("session") == sid) {
-            // ключ с sid: msgid генерится в каждой сессии независимо (миллисекунды),
-            // и две сессии могут выдать одинаковый — пропуск одной глушил бы чужое
-            val mid = o.optString("msgid")
-            if (mid.isNotEmpty() && !skippedMsgIds.contains("$sid|$mid")) {
-                skippedMsgIds.addLast("$sid|$mid")
-                while (skippedMsgIds.size > 50) skippedMsgIds.removeFirst()
-            }
-        }
+        for (o in heldQueue) if (o.optString("session") == sid) skipTail(o)
+        saveSkipped()
         heldQueue.clear()
         for (o in keep) heldQueue.addLast(o)
         if (n > 0) LogBus.add(tr("пропустил накопленное: $n ч. — они остаются в ленте канала", "skipped backlog: $n parts — they stay in the channel feed"))
@@ -5038,7 +5171,18 @@ class BridgeService : Service() {
             roundMicLowered = true
             LogBus.add(tr("круг: микрофон опущен — сначала слушаем", "round: microphone lowered — listening first"))
         }
+        // v1.74: answers already waiting take their own steps, as the ones that arrive during the round do
+        // (v1.62). Left in the queue, they sounded between steps and then once more as a step.
+        val waitingLive = playQueue.filter {
+            !it.optBoolean("round") && !it.has("sel") && !it.optBoolean("pick") &&
+                (playingKept || it.optString("session") != currentSid)
+        }
+        playQueue.removeAll(waitingLive); roundHeld.addAll(waitingLive)
+        val speaking = playing && !playingKept
+        liveInRound = speaking
         roundQueue.clear(); roundQueue.addAll(sids); roundTotal = sids.size
+        // the channel speaking right now is the first step: it is not repeated later
+        currentSid?.let { if (speaking && roundQueue.remove(it)) roundQueue.addFirst(it) }
         LogBus.add(tr("круг по каналам: ", "round over channels: ") + sids.joinToString(", ") { nameOf(it) })
         roundNext()
     }
@@ -5046,6 +5190,16 @@ class BridgeService : Service() {
     // ручной пропуск текущего шага (та же кнопка во время круга)
     fun roundSkip() {
         val cur = roundSid ?: return
+        liveInRound = false
+        if (gapOpen() && boundarySid == cur) {   // v1.74: "next" lets the announced step in
+            if (skipWait()) return
+            // a dictation is open: the step waits for it in kickPlayback instead of being dropped
+            if (!paused && saidSomething()) { boundaryHoldUntil = 0L; kickPlayback(); return }
+        }
+        // v1.74: the skipped step must not sound after the next one; a live answer in it waits for the end of the round
+        val left = playQueue.filter { it.optBoolean("round") && it.optString("session") == cur && (it.has("sel") || roundStepTs == 0L) }
+        playQueue.removeAll(left)
+        for (e in left) if (!e.has("sel")) { e.remove("round"); roundHeld.add(e) }
         LogBus.add(tr("круг: пропускаю «${nameOf(cur)}»", "round: skipping “${nameOf(cur)}”"))
         roundNext()
     }
@@ -5066,6 +5220,7 @@ class BridgeService : Service() {
     private fun roundIdle() {
         val cur = roundSid ?: return
         if (roundStepTs == 0L) return
+        liveInRound = false
         val gen = roundGen
         noAutoWakeUntil = 0L   // «отбой» внутри круга = «дальше», следующий шаг должен поднять микрофон
         LogBus.add(tr("круг: на «${nameOf(cur)}» без ответа — дальше", "round: no reply to “${nameOf(cur)}” — next"))
@@ -5074,6 +5229,7 @@ class BridgeService : Service() {
 
     private fun roundNext() {
         roundStepTs = 0L
+        roundSounded = false
         val gen = ++roundGen
         var sid: String? = null
         while (roundQueue.isNotEmpty()) {
@@ -5099,21 +5255,21 @@ class BridgeService : Service() {
             return
         }
         // свежий ответ этого канала уже играет или ждёт в очереди — он и есть последнее
-        if (playing && currentSid == sid) { roundStepTs = System.currentTimeMillis(); return }
+        if (playing && !playingKept && currentSid == sid) { roundStepTs = System.currentTimeMillis(); return }
         val name = nameOf(sid)
         // шаг так и не зазвучал (звук не скачался) — не висеть вечно. Пока юзер диктует или играет
         // чужое, шаг ждёт законно: срок откладывается. Сработал — шаг убирается из очереди.
         lateinit var watch: Runnable
         watch = Runnable {
             if (!alive || roundGen != gen || roundSid != sid || roundStepTs != 0L) return@Runnable
-            if (listening || dictHold || playing) { main.postDelayed(watch, 15000); return@Runnable }
+            if (listening || dictHold || playing || gapOpen()) { main.postDelayed(watch, 15000); return@Runnable }
             playQueue.removeAll { it.optBoolean("round") && it.optString("session") == sid }
             LogBus.add(tr("круг: «$name» не зазвучал — дальше", "round: “$name” did not play — next"))
             roundNext()
         }
         main.postDelayed(watch, 90000)
         dropPlayedCopies()   // else the step would wait 90 s for copies playNext throws away
-        val queued = playQueue.filter { it.optString("session") == sid }
+        val queued = playQueue.filter { it.optString("session") == sid && !it.optBoolean("keepTarget") }
         if (queued.isNotEmpty()) { for (e in queued) e.put("round", true); kickPlayback(); return }
         Thread {
             var items = try { lastMessageItems(sid) } catch (_: Exception) { null }
@@ -5125,9 +5281,9 @@ class BridgeService : Service() {
                 if (!alive || roundSid != sid || roundGen != gen) return@post
                 // v1.71: the live answer of this channel came while the history was loading: it is the step
                 if (roundStepTs != 0L) return@post
-                if (playing && currentSid == sid) { roundStepTs = System.currentTimeMillis(); return@post }
+                if (playing && !playingKept && currentSid == sid) { roundStepTs = System.currentTimeMillis(); return@post }
                 dropPlayedCopies()
-                val live = playQueue.filter { it.optString("session") == sid }
+                val live = playQueue.filter { it.optString("session") == sid && !it.optBoolean("keepTarget") }
                 if (live.isNotEmpty()) { for (e in live) e.put("round", true); kickPlayback(); return@post }
                 if (items == null) {
                     LogBus.add(tr("круг: нет связи с релеем, «$name» пропущен", "round: no relay connection, “$name” skipped"))
@@ -5535,7 +5691,11 @@ class BridgeService : Service() {
             // происходит (кнопочный режим: микрофон сам не встал, сна не будет), не держит их вечно
             if (roundSid != null && roundStepTs != 0L && !listening && !playing && !dictHold &&
                 now - roundStepTs > 90000 && now - maxOf(lastPlaybackTs, lastPlaybackEndTs, userActionTs) > 60000) roundIdle()
+            // v1.74: in a round silence means "next" in the gap too (v1.52), else the round hangs on it
+            if (roundSid != null && gapOpen() && !listening && !dictHold &&
+                now - maxOf(gapSince, listenStartedAt, userActionTs) > 90000) skipWait()
             if (Cfg.handsFree && listening && !playing && idleFor > 300000) {
+                if (roundSid != null && gapOpen()) answeredCurrent = true   // the flush below must not reopen the same gap
                 // v0.61: в режиме «только слово и кнопка» таймеров, которые отправили бы черновик
                 // раньше, БОЛЬШЕ НЕТ — значит накопленное здесь может быть живым сообщением, а не
                 // фоновым мусором, и выбросить его молча было бы худшей бедой проекта. Досылаем.
@@ -5679,15 +5839,16 @@ class BridgeService : Service() {
     }
 
     private fun send(text: String, attempt: Int = 0, began: Long = takeDraftStart(), to: String = "",
-                     mid: String = java.util.UUID.randomUUID().toString()) {   // the relay knows a repeat by mid and does not queue the order twice
+                     mid: String = Delivery.newId()) {   // v1.74: the relay knows a repeat by it and does not queue the order twice
         val sentAt = System.currentTimeMillis()
-        // a repeat and a saved message keep their first target: another session may have spoken meanwhile
+        // v1.74: a repeat and a saved message keep their first target — while the text waited,
+        // another session may have spoken, and the reply used to follow it (audit 24.12)
         if (to.isNotEmpty() && SessionBook.isMuted(to)) {
             LogBus.add(tr("сохранённое не отправлено: канал убран: ${text.take(60)}", "saved message not sent: channel removed: ${text.take(60)}"))
             beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
             return
         }
-        val sid = to.ifEmpty { Cfg.replyTarget }.ifEmpty { lastSession?.takeIf { !SessionBook.isMuted(it) } ?: "" }   // v1.61: never into a removed channel
+        val sid = Delivery.retryTarget(to, Cfg.replyTarget.ifEmpty { lastSession?.takeIf { !SessionBook.isMuted(it) } ?: "" })   // v1.61: never into a removed channel
         val projLabel = SessionBook.all().firstOrNull { it.sid == sid }?.proj ?: lastProj
         if (sid.isEmpty()) {
             LogBus.add(tr("не знаю, в какую сессию отправлять (ещё не было озвучек)", "don't know which session to send to (no playback yet)"))
@@ -5699,6 +5860,7 @@ class BridgeService : Service() {
             .url("${Cfg.url}/say?token=${Cfg.token}")
             .post(body)
             .build()
+        onTheWay.add(mid)
         http.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 main.post {
@@ -5708,7 +5870,8 @@ class BridgeService : Service() {
                         main.postDelayed({ if (alive) send(text, 1, began, sid, mid) }, 3000)
                         return@post
                     }
-                    if (unsent.size < 10) unsent.addLast(Triple(sid, text, mid))
+                    onTheWay.remove(mid)
+                    if (unsent.size < 50) unsent.addLast(Triple(sid, text, mid))
                     beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
                     buzz(500)
                     cue(tr("не ушло, отправлю при связи", "not sent, will send when back online"))
@@ -5725,6 +5888,7 @@ class BridgeService : Service() {
                 response.close()
                 main.post {
                     if (!alive) return@post
+                    onTheWay.remove(mid)
                     if (ok) {
                         beepBoth(ToneGenerator.TONE_PROP_BEEP2, 150)
                         // v0.5.4 (боевое «бип слышно не всегда»): подтверждение тем каналом, который

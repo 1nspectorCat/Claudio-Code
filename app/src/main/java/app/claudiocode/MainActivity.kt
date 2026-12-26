@@ -98,7 +98,7 @@ class MainActivity : AppCompatActivity() {
     ) { uris -> uris.forEach { sendFile(it) } }
     private lateinit var textStatus: TextView
     private var textSending = false
-    private var typedId = "" to ""   // channel and text -> id: sending the same unsent text again is a repeat
+    private var typedId = "" to ""   // v1.74: channel and text -> id: sending the same unsent text again is a repeat
 
     // ── оверлеи ──
     private lateinit var sheetOverlay: FrameLayout
@@ -338,6 +338,8 @@ class MainActivity : AppCompatActivity() {
         buildDebugOverlay()
         buildOnboardOverlay()
         textEdit.setText(savedInstanceState?.getString("textDraft").orEmpty())
+        // v1.74: after setText (an empty field clears it): the restored draft keeps its id
+        typedId = savedInstanceState?.getString("typedKey").orEmpty() to savedInstanceState?.getString("typedMid").orEmpty()
 
         setContentView(rootFrame)
         // targetSdk 35: edge-to-edge принудителен — отступы под статусбар и жесты сами.
@@ -390,6 +392,8 @@ class MainActivity : AppCompatActivity() {
         outState.putString("feedSid", feedSid)
         outState.putString("viewSid", viewSid)
         outState.putString("textDraft", textEdit.text.toString())
+        outState.putString("typedKey", typedId.first)
+        outState.putString("typedMid", typedId.second)
         outState.putString("hubReq", hubReq)
         outState.putString("hubReqCmd", hubReqCmd)
         outState.putString("hubReqArg", hubReqArg)
@@ -797,7 +801,7 @@ class MainActivity : AppCompatActivity() {
             showTextStatus(tr("не ушло: кривой пин в настройках", "not sent: bad pin in settings"), cPlay)
             return
         }
-        if (typedId.first != "$sid\n$raw") typedId = "$sid\n$raw" to java.util.UUID.randomUUID().toString()
+        if (typedId.first != "$sid\n$raw") typedId = "$sid\n$raw" to Delivery.newId()
         val body = JSONObject().put("session_id", sid).put("text", tr("(набрано текстом) $raw", "(typed) $raw")).put("mid", typedId.second).toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
         val req = try {
