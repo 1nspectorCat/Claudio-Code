@@ -604,7 +604,8 @@ async function tick() {
         // A late piece only fills the gap: what was said after it has already been judged.
         if ([...st.parts.keys()].some(k => k > seq)) {
           // A piece cut in the middle of speech is not a command: the words after it are already here.
-          const sleep = !cut && st.appV >= 54 && [spoken(st, seq + 1), segText].some(t => (parseCmd(t) || {}).cmd === 'sleep');
+          if (cut && (parseCmd(segText) || {}).cmd === 'sleep') st.sleepText = true;
+          const sleep = !cut && st.appV >= 54 && [st.sleepText ? '' : spoken(st, seq + 1), segText].some(t => (parseCmd(t) || {}).cmd === 'sleep');
           // A command said on its own takes back what was said before it, not what was said after.
           if (sleep || (!cut && st.appV >= 36 && !/\s/.test(segText) && tailCancel(segText))) {
             log(`utt ${utt} seg ${seq}: late "${segText}" — erases the speech before it only`);
@@ -617,6 +618,12 @@ async function tick() {
         // hear utt_cancelled and would silently lose everything after it)
         // In a piece cut by its length the word may be the middle of a sentence: like the send word, it waits for the next piece.
         const held = st.cutPend; st.cutPend = null;
+        // Silence confirms the command only when it follows it directly: the piece between them may hold words.
+        if (held && !segText) {
+          let next = held.seq + 1;
+          while (st.doneSeqs.has(next)) next++;
+          if (next < seq) { st.cutPend = held.hole ? held : { ...held, hole: true, deadline: Math.max(held.deadline, Date.now() + 15000) }; continue; }   // the wait is extended once
+        }
         if (held && held.cmd && segText) st.sleepText = true;
         const hold = cmd => {
           if (!cut || !segText) return false;
