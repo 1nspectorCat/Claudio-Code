@@ -5844,6 +5844,7 @@ class BridgeService : Service() {
         // v1.74: a repeat and a saved message keep their first target — while the text waited,
         // another session may have spoken, and the reply used to follow it (audit 24.12)
         if (to.isNotEmpty() && SessionBook.isMuted(to)) {
+            onTheWay.remove(mid)
             LogBus.add(tr("сохранённое не отправлено: канал убран: ${text.take(60)}", "saved message not sent: channel removed: ${text.take(60)}"))
             beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
             return

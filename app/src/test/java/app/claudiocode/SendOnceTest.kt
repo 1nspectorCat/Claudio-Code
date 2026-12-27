@@ -143,4 +143,17 @@ class SendOnceTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals("waits for the repeat", true, ctl.get().hasUnsentWords())
     }
+
+    /** The channel is removed while its message waits for the repeat: the message is dropped, nothing is left "on its way". */
+    @Test fun messageToARemovedChannelIsNotOnItsWay() {
+        val app = RuntimeEnvironment.getApplication()
+        SessionBook.seen(app, "X", "x", System.currentTimeMillis())
+        try {
+            send("buy it")
+            until("first try failed") { said.size >= 1 }
+            SessionBook.setMuted(app, "X", true)
+            until("nothing on its way") { !ctl.get().hasUnsentWords() }
+            assertEquals("not sent to a removed channel", 1, said.size)
+        } finally { SessionBook.setMuted(app, "X", false) }
+    }
 }
