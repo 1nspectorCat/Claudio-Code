@@ -237,4 +237,40 @@ class PlaybackLossTest {
         BridgeService::class.java.getDeclaredMethod("handleEvent", String::class.java).apply { isAccessible = true }.invoke(svc, message()[1].toString())
         assertTrue(get<ArrayDeque<JSONObject>>("playQueue").any { it.optString("session") == "Y" })
     }
+
+    @Test fun replayThePlayerRefusedGivesTheReplyBack() {
+        ShadowMediaPlayer.setMediaInfoProvider { null }
+        svc.playFrom("Y", "y", listOf("/audio/y1.ogg" to 1000L, "/audio/y2.ogg" to 2000L))
+        until("both refused") { !get<Boolean>("playing") && get<Any?>("loading") == null && get<ArrayDeque<JSONObject>>("playQueue").isEmpty() }
+        assertEquals("X", get<String?>("lastSession"))
+        assertEquals("X", prefs().getString("lastSession", ""))
+    }
+
+    /** Voice cues are off here: the text of the message is not read aloud either, so nothing was heard. */
+    @Test fun replayWithTextButNoSoundGivesTheReplyBack() {
+        ShadowMediaPlayer.setMediaInfoProvider { null }
+        svc.playFrom("Y", "y", listOf("/audio/y1.ogg" to 1000L), "the text")
+        until("refused") { !get<Boolean>("playing") && get<Any?>("loading") == null && get<ArrayDeque<JSONObject>>("playQueue").isEmpty() }
+        assertEquals("X", get<String?>("lastSession"))
+    }
+
+    @Test fun replayThatSoundedTakesTheReply() {
+        svc.playFrom("Y", "y", listOf("/audio/y1.ogg" to 1000L))
+        until("player started") { get<MediaPlayer?>("player") != null }
+        assertEquals("Y", get<String?>("lastSession"))
+        assertEquals(1, get<Int>("chosenOk"))
+    }
+
+    @Test fun partTheRelayNoLongerHasIsNotOfferedAgain() {
+        audioCode = 404
+        play(part())
+        until("gone") { server.requestCount >= 1 && !get<Boolean>("playing") && get<Any?>("loading") == null }
+        assertTrue(prefs().getString("playedAudio", "")!!.contains("/audio/y1.ogg"))   // survives a restart
+        val now = System.currentTimeMillis()
+        set("lastEventTs", 0L)
+        val hello = JSONObject().put("type", "hello").put("now", now)
+            .put("recent", org.json.JSONArray().put(part().put("ts", now - 1000)).put(part(2).put("ts", now - 900)))
+        BridgeService::class.java.getDeclaredMethod("handleEvent", String::class.java).apply { isAccessible = true }.invoke(svc, hello.toString())
+        assertEquals(listOf("/audio/y2.ogg"), held)
+    }
 }

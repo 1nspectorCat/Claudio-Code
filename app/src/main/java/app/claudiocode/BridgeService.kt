@@ -2061,6 +2061,29 @@ class BridgeService : Service() {
 
     // v1.74: ids of messages the relay has not answered yet, the pause before the repeat included (main thread)
     private val onTheWay = HashSet<String>()
+    // v1.75: one message at a time per session, the later ones wait behind it: "cancel" must not overtake "buy"
+    private class Said(val text: String, val began: Long, val sid: String, val mid: String, val at: Long)
+    private class Line(val mid: String, val behind: ArrayDeque<Said> = ArrayDeque()) { var refused = false }
+    private val lines = HashMap<String, Line>()
+
+    // The first message is delivered or given up: the next one goes.
+    private fun nextInLine(sid: String, mid: String) {
+        val l = lines[sid]?.takeIf { it.mid == mid } ?: return
+        lines.remove(sid)
+        val n = l.behind.pollFirst() ?: return
+        lines[sid] = Line(n.mid, l.behind)
+        send(n.text, 0, n.began, n.sid, n.mid, n.at)
+    }
+
+    // v0.36: the messages the network did not take; lines keep their order
+    private fun flushUnsent() {
+        val all = unsent.toList()
+        unsent.clear()
+        for ((to, t, mid) in all) {
+            LogBus.add(tr("досылаю сохранённое: ${t.take(50)}", "resending saved: ${t.take(50)}"))
+            send(t, attempt = 1, began = 0L, to = to, mid = mid, at = 0L)   // v1.43: старый текст — не ответ на текущее
+        }
+    }
 
     @Volatile private var pendingTargetSid: String? = null
     private var pendingTargetListen = false
@@ -2433,7 +2456,7 @@ class BridgeService : Service() {
         val t = chosenText.trim()
         // v1.46 (ревью): ни звука, ни текста — юзер этот канал не услышал, адресат возвращается к прежнему
         val prev = replayPrev
-        if (t.isEmpty() && prev != null && sel == replaySelSeen && lastSession == o.optString("session") && !speechInFlight()) {
+        if ((t.isEmpty() || !Cfg.voiceCues || !ttsReady || Cfg.voiceOff) && prev != null && sel == replaySelSeen && lastSession == o.optString("session") && !speechInFlight()) {
             lastSession = prev.session
             lastProj = prev.proj
             speakerStartTs = prev.speakerTs
@@ -2635,11 +2658,7 @@ class BridgeService : Service() {
                     // v0.26: голосом — только на СМЕНУ состояния, иначе реконнекты засыплют репликами
                     if (wasDown && announcedLink != true) { announcedLink = true; cue(tr("рация на связи", "radio online")); buzz(60) }
                     // v0.36: досылаем то, что не ушло из-за сети (send() больше не теряет текст)
-                    while (unsent.isNotEmpty()) {
-                        val (to, t, mid) = unsent.pollFirst() ?: break
-                        LogBus.add(tr("досылаю сохранённое: ${t.take(50)}", "resending saved: ${t.take(50)}"))
-                        send(t, attempt = 1, began = 0L, to = to, mid = mid)   // v1.43: старый текст — не ответ на текущее
-                    }
+                    flushUnsent()
                 }
             }
 
@@ -3653,7 +3672,7 @@ class BridgeService : Service() {
                                 loading = null
                                 // v1.74: the part is not dropped — it waits for «слушать» and for the next
                                 // launch; a file the relay no longer has (404) is not worth keeping
-                                if (!gone) keepForLater(o)
+                                if (gone) { markPlayed(o.optString("audio")); savePlayed() } else keepForLater(o)   // v1.75: gone = never offer it again
                                 restoreSpeaker()
                                 if (announce) announcedMsgId = null   // its name has not sounded either
                                 // v1.43: весь выбранный звук удалён — фраза вместо тишины, и пустая
@@ -3674,7 +3693,6 @@ class BridgeService : Service() {
             main.post {
                 if (!alive) return@post
                 if (gen != playGen) return@post   // за время докачки нажали «стоп» — часть не играем
-                chosenPartDone(o, true)
                 loading = null
                 if (!paused) playing = true   // headphones may have dropped out and returned meanwhile
                 unheard[file] = o
@@ -3712,7 +3730,11 @@ class BridgeService : Service() {
         if (o.optBoolean("refused")) heard(f)
         else { unheard.remove(f); keepForLater(o.put("refused", true)) }
         restoreSpeaker()
-        roundStepSilent(o)
+        if (chosenPartDone(o, false, false) && playQueue.isEmpty() && fileQueue.isEmpty()) {
+            if (batch.isNotEmpty()) { lastBatch = batch.toList(); batch = mutableListOf() }   // or playNext beeps over the phrase
+            playing = false; abandonFocusAfterCues(0)
+        }   // v1.75: a replay that never sounded gives the reply back
+        if (!o.has("sel")) roundStepSilent(o)   // "sel" is handled in chosenPartDone
     }
 
     // None of the round step sounded and nothing of it is left: there is nothing to reply to.
@@ -3757,6 +3779,9 @@ class BridgeService : Service() {
         getSharedPreferences("bridge", MODE_PRIVATE).edit()
             .putString("lastSession", lastSession).putString("lastProj", lastProj).apply()
     }
+
+    private fun savePlayed() = getSharedPreferences("bridge", MODE_PRIVATE).edit()
+        .putString("playedAudio", playedAudio.toList().takeLast(60).joinToString("\n")).apply()
 
     private fun sounded(audio: String) = audio in playedAudio || unheard.values.any { it.optString("audio") == audio }
 
@@ -3914,6 +3939,7 @@ class BridgeService : Service() {
                 start()
                 // the sound is really there: from now on the reply belongs to this session
                 speakerBefore = null
+                unheard[f]?.let { chosenPartDone(it, true) }   // v1.75: counted at the sound, not at the download
                 lossCued = false
                 unheard[f]?.let { if (it.optBoolean("round") && it.optString("session") == roundSid) roundSounded = true }
                 // v1.15: ожидание реплики у kickPlayback ограничено 3с — если фраза ещё
@@ -5829,6 +5855,7 @@ class BridgeService : Service() {
     // v0.36 (аудит): сбой сети больше НЕ теряет надиктованное безвозвратно (draft очищается
     // до send во всех путях): один повтор через 3с, затем текст ложится в очередь unsent и
     // досылается при реконнекте. Отклонение сервером (4xx) не повторяем — это не сеть.
+    // v1.75: 429 and 5xx are "not now", not "no": again in 3s, then every minute, six tries in all.
     // v1.43 (хвост ревью v1.42): began — подъём микрофона, на котором начат черновик. Ответом на
     // текущее сообщение считаем только начатое ПОСЛЕ того, как оно зазвучало — как в utt_sent.
     // Момент отправки для этого не годится: черновик, начатый до ответа, засчитывался бы ему.
@@ -5839,20 +5866,31 @@ class BridgeService : Service() {
     }
 
     private fun send(text: String, attempt: Int = 0, began: Long = takeDraftStart(), to: String = "",
-                     mid: String = Delivery.newId()) {   // v1.74: the relay knows a repeat by it and does not queue the order twice
-        val sentAt = System.currentTimeMillis()
+                     mid: String = Delivery.newId(), at: Long? = null) {   // v1.74: the relay knows a repeat by it and does not queue the order twice
+        val sentAt = at ?: System.currentTimeMillis()   // a retry keeps the first time: a manual choice made since is newer
         // v1.74: a repeat and a saved message keep their first target — while the text waited,
         // another session may have spoken, and the reply used to follow it (audit 24.12)
         if (to.isNotEmpty() && SessionBook.isMuted(to)) {
             onTheWay.remove(mid)
             LogBus.add(tr("сохранённое не отправлено: канал убран: ${text.take(60)}", "saved message not sent: channel removed: ${text.take(60)}"))
             beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
+            cue(tr("не отправилось", "not sent"))
+            nextInLine(to, mid)
             return
         }
         val sid = Delivery.retryTarget(to, Cfg.replyTarget.ifEmpty { lastSession?.takeIf { !SessionBook.isMuted(it) } ?: "" })   // v1.61: never into a removed channel
         val projLabel = SessionBook.all().firstOrNull { it.sid == sid }?.proj ?: lastProj
         if (sid.isEmpty()) {
             LogBus.add(tr("не знаю, в какую сессию отправлять (ещё не было озвучек)", "don't know which session to send to (no playback yet)"))
+            return
+        }
+        if (unsent.any { it.first == sid }) flushUnsent()   // the saved words go first
+        lines.getOrPut(sid) { Line(mid) }.takeIf { it.mid != mid }?.let {
+            it.behind.addLast(Said(text, began, sid, mid, sentAt))
+            onTheWay.add(mid)
+            LogBus.add(tr("уйдёт следом за предыдущим: ${text.take(60)}", "goes after the previous one: ${text.take(60)}"))
+            if (it.refused) cue(tr("сервер занят, повторю", "server is busy, will retry"))
+            kickPlayback()
             return
         }
         val body = JSONObject().put("session_id", sid).put("text", text).put("mid", mid).toString()
@@ -5868,14 +5906,26 @@ class BridgeService : Service() {
                     if (!alive) return@post
                     if (attempt == 0) {
                         LogBus.add(tr("отправка не удалась (${e.message?.take(30)}) — повтор через 3с", "send failed (${e.message?.take(30)}) — retry in 3s"))
-                        main.postDelayed({ if (alive) send(text, 1, began, sid, mid) }, 3000)
+                        main.postDelayed({ if (alive) send(text, 1, began, sid, mid, sentAt) }, 3000)
                         return@post
                     }
                     onTheWay.remove(mid)
-                    if (unsent.size < 50) unsent.addLast(Triple(sid, text, mid))
-                    beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
-                    buzz(500)
-                    cue(tr("не ушло, отправлю при связи", "not sent, will send when back online"))
+                    var fresh = at != 0L   // 0 = was saved before, already announced
+                    var full = false
+                    if (unsent.size < 50) unsent.addLast(Triple(sid, text, mid)) else full = true
+                    if (lines[sid]?.mid == mid) for (n in lines.remove(sid)!!.behind) {   // same order in the saved ones
+                        onTheWay.remove(n.mid)
+                        if (n.at != 0L) fresh = true
+                        if (unsent.size < 50) unsent.addLast(Triple(sid, n.text, n.mid)) else full = true
+                    }
+                    // the link may be up all the same: then no reconnect comes to send them
+                    main.postDelayed({ if (alive && wsUp) flushUnsent() }, 60_000L)
+                    if (full) LogBus.add(tr("сохранённых уже 50 — последнее потеряно", "50 messages saved already — the last one is lost"))
+                    if (fresh) {
+                        beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
+                        buzz(500)
+                        cue(if (full) tr("не отправилось", "not sent") else tr("не ушло, отправлю при связи", "not sent, will send when back online"))
+                    }
                     LogBus.add(tr("отправка НЕ удалась: ${e.message} — сохранил, дошлю при связи: ${text.take(60)}", "send FAILED: ${e.message} — saved, will resend when connected: ${text.take(60)}"))
                     kickPlayback()   // v0.5.3: не держать очередь озвучек из-за сбоя отправки
                 }
@@ -5889,6 +5939,14 @@ class BridgeService : Service() {
                 response.close()
                 main.post {
                     if (!alive) return@post
+                    if ((code == 429 || code >= 500) && attempt < 5) {   // mid stays in onTheWay: the words are not lost yet
+                        LogBus.add(tr("релей ответил $code — повторю: ${text.take(60)}", "relay answered $code — will retry: ${text.take(60)}"))
+                        lines[sid]?.refused = true
+                        if (attempt == 1) { buzz(500); cue(tr("сервер занят, повторю", "server is busy, will retry")) }
+                        main.postDelayed({ if (alive) send(text, attempt + 1, began, sid, mid, sentAt) }, if (attempt == 0) 3000L else 60_000L)
+                        kickPlayback()
+                        return@post
+                    }
                     onTheWay.remove(mid)
                     if (ok) {
                         beepBoth(ToneGenerator.TONE_PROP_BEEP2, 150)
@@ -5939,8 +5997,11 @@ class BridgeService : Service() {
                         applyPendingTarget()   // v0.78: отложенное переключение адресата
                     } else {
                         beepBoth(ToneGenerator.TONE_PROP_NACK, 300)
+                        buzz(500)
+                        cue(tr("не отправилось", "not sent"))
                         LogBus.add(tr("отправка ОТКЛОНЕНА ($code): ${err ?: "?"} — текст: ${text.take(60)}", "send REJECTED ($code): ${err ?: "?"} — text: ${text.take(60)}"))
                     }
+                    nextInLine(sid, mid)
                     kickPlayback()   // v0.5.3: отправка ушла — выпустить отложенный ответ из очереди
                 }
             }

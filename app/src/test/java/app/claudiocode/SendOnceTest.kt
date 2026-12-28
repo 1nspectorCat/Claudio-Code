@@ -31,14 +31,22 @@ class SendOnceTest {
     private val server = MockWebServer()
     private val said = CopyOnWriteArrayList<JSONObject>()
     @Volatile private var online = false
+    @Volatile private var refuse = 0   // the relay answers, but with this error code
+    @Volatile private var drop = false   // the link is up, but /say breaks off
+    private val busyForBuy = java.util.concurrent.atomic.AtomicInteger()   // "buy it" gets a slow 503 this many times
+    private val taken = CopyOnWriteArrayList<String>()   // what the relay accepted, in order
     private lateinit var ctl: ServiceController<BridgeService>
 
     @Before fun start() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
                 request.path!!.startsWith("/say") -> {
-                    said.add(JSONObject(request.body.readUtf8()))
-                    if (online) MockResponse().setBody("{\"ok\":true}")
+                    val o = JSONObject(request.body.readUtf8())
+                    said.add(o)
+                    if (refuse != 0) MockResponse().setResponseCode(refuse).setBody("{}")
+                    else if (online && !drop && o.optString("text") == "buy it" && busyForBuy.getAndDecrement() > 0)
+                        MockResponse().setResponseCode(503).setBody("{}").setHeadersDelay(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    else if (online && !drop) { taken.add(o.optString("text")); MockResponse().setBody("{\"ok\":true}") }
                     else MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
                 }
                 online && request.getHeader("Upgrade") != null -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
@@ -62,11 +70,11 @@ class SendOnceTest {
         m.invoke(null, ctl.get(), text, 0, 0L, "", *arrayOfNulls<Any?>(m.parameterCount - 7), 0b11110, null)
     }
 
-    private fun until(what: String, ok: () -> Boolean) {
+    private fun until(what: String, stepMs: Long = 200, ok: () -> Boolean) {
         val end = System.currentTimeMillis() + 15000
         while (!ok()) {
             assertTrue("timed out: $what", System.currentTimeMillis() < end)
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200)); Thread.sleep(20)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(stepMs)); Thread.sleep(20)
         }
     }
 
@@ -85,6 +93,116 @@ class SendOnceTest {
         send("buy it")
         until("a new order") { said.size > n }
         assertNotEquals("a new order needs its own id", ids.first(), said.last().optString("mid"))
+    }
+
+    private fun waiting() = (BridgeService::class.java.getDeclaredField("onTheWay").apply { isAccessible = true }.get(ctl.get()) as Collection<*>).size
+
+    /** A busy or broken relay: the words are said again later, under the same id, and arrive once. */
+    @Test fun wordsRefusedByABusyRelayAreSentAgain() {
+        for (code in listOf(429, 503)) {
+            said.clear(); refuse = code; online = true
+            send("buy it")
+            until("two tries, $code") { said.size >= 2 }
+            assertEquals(1, waiting())
+            refuse = 0
+            until("delivered, $code", 5000) { said.size >= 3 && waiting() == 0 }
+            assertEquals(1, said.map { it.optString("mid") }.toSet().size)
+            assertEquals(setOf("buy it"), said.map { it.optString("text") }.toSet())
+        }
+    }
+
+    /** "buy", refused for now, then "cancel": the second may not overtake the first. */
+    @Test fun laterWordsWaitForTheRefusedOnes() {
+        refuse = 503; online = true
+        send("buy it")
+        until("refused twice") { said.size >= 2 }
+        refuse = 0
+        send("cancel"); send("and stop")
+        until("all delivered", 5000) { waiting() == 0 }
+        assertEquals(listOf("buy it", "buy it", "buy it", "cancel", "and stop"), said.map { it.optString("text") })
+    }
+
+    private fun saved() = (BridgeService::class.java.getDeclaredField("unsent").apply { isAccessible = true }.get(ctl.get()) as Collection<*>).size
+    private fun connect() {
+        BridgeService::class.java.getDeclaredMethod("connect").apply { isAccessible = true }.invoke(ctl.get())
+        val up = BridgeService::class.java.getDeclaredField("wsUp").apply { isAccessible = true }
+        until("link up") { up.getBoolean(ctl.get()) }
+    }
+
+    /** Said one right after another: the first is refused while the second is already on its way. */
+    @Test fun wordsSaidInARowKeepTheirOrder() {
+        online = true; busyForBuy.set(2)
+        send("buy it"); send("cancel"); send("and stop")
+        until("all delivered", 5000) { taken.size >= 3 && waiting() == 0 }
+        assertEquals(listOf("buy it", "cancel", "and stop"), taken.toList())
+    }
+
+    @Test fun savedWordsKeepTheirOrder() {
+        send("buy it"); send("cancel")
+        until("saved") { saved() == 2 }
+        online = true; busyForBuy.set(1)
+        connect()
+        until("all delivered", 5000) { taken.size >= 2 && waiting() == 0 }
+        assertEquals(listOf("buy it", "cancel"), taken.toList())
+    }
+
+    /** Every new message that did not go is announced, the ones waiting behind an old one too. */
+    @Test fun eachUnsentMessageIsAnnounced() {
+        val vib = RuntimeEnvironment.getApplication().getSystemService(android.os.Vibrator::class.java)
+        send("buy it")
+        until("saved") { saved() == 1 }
+        assertEquals(500L, shadowOf(vib).milliseconds)
+        vib.vibrate(android.os.VibrationEffect.createOneShot(1, 1))
+        send("cancel")
+        until("both saved") { saved() == 2 }
+        assertEquals(500L, shadowOf(vib).milliseconds)
+    }
+
+    /** The link never went down, so no reconnect will come to push the saved words. */
+    @Test fun savedWordsGoOutWithoutAReconnect() {
+        online = true; connect(); drop = true
+        send("buy it")
+        until("saved") { saved() == 1 }
+        drop = false
+        until("delivered", 5000) { taken.size == 1 && waiting() == 0 }
+        assertEquals(0, saved())
+    }
+
+    @Test fun newWordsGoAfterTheSavedOnes() {
+        online = true; connect(); drop = true
+        send("buy it")
+        until("saved") { saved() == 1 }
+        drop = false
+        send("cancel")
+        until("both delivered", 5000) { taken.size == 2 && waiting() == 0 }
+        assertEquals(listOf("buy it", "cancel"), taken.toList())
+    }
+
+    @Test fun lateDeliveryKeepsANewerManualChoice() {
+        fun f(n: String) = BridgeService::class.java.getDeclaredField(n).apply { isAccessible = true }
+        refuse = 503; online = true
+        send("buy it")
+        until("refused twice") { said.size >= 2 }
+        val pin = System.currentTimeMillis()
+        Cfg.replyTarget = "X"; f("manualPinTs").set(ctl.get(), pin)
+        refuse = 0
+        until("delivered", 5000) { waiting() == 0 }
+        assertEquals(pin, f("manualPinTs").get(ctl.get()))
+    }
+
+    @Test fun wordsTheRelayWillNeverTakeAreNotRepeated() {
+        refuse = 400; online = true
+        send("buy it")
+        until("answered") { said.size == 1 && waiting() == 0 }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(5)); Thread.sleep(300)
+        assertEquals(1, said.size)
+    }
+
+    @Test fun repeatsToABrokenRelayEnd() {
+        refuse = 500; online = true
+        send("buy it")
+        until("given up", 10_000) { said.size >= 2 && waiting() == 0 }
+        assertEquals(6, said.size)
     }
 
     /** Typed text: the same unsent draft sent again is a repeat; the same words typed anew are a new order. */
