@@ -57,8 +57,10 @@ class MainActivity : AppCompatActivity() {
     private val cCard = 0xFF262523.toInt()
     private val cLine = 0xFF33302C.toInt()
     private val cText = 0xFFF0EEE6.toInt()
-    private val cDim = 0xFF9C968C.toInt()
-    private val cFaint = 0xFF6B665E.toInt()
+    private val cDim = 0xFFB8B2A7.toInt()
+    private val cFaint = 0xFF9C968C.toInt()    // 4.5:1 or better on every background
+    private val cEdge = 0xFF6B665E.toInt()     // button borders
+    private val cAlert = 0xFFE0B25C.toInt()    // warnings written as text
     private val cPlay = 0xFFD97757.toInt()
     private val cLive = 0xFFC96442.toInt()
     private val cMic = 0xFF343230.toInt()
@@ -68,8 +70,9 @@ class MainActivity : AppCompatActivity() {
     // ── главный экран ──
     private lateinit var rootFrame: FrameLayout
     private lateinit var chipBtn: TextView
-    private lateinit var muteBtn: TextView
-    private lateinit var voiceBtn: TextView
+    private lateinit var chipSub: TextView
+    private lateinit var muteBtn: android.widget.ImageView
+    private lateinit var voiceBtn: android.widget.ImageView
     private lateinit var feedScroll: ScrollView
     private lateinit var feedBox: LinearLayout
     private lateinit var bannerBtn: TextView
@@ -79,6 +82,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var speedLabel: TextView
     private lateinit var circle: LinearLayout
     private lateinit var circleBig: TextView
+    private lateinit var btnRow: LinearLayout
+    private var tight = false       // keyboard open or a low window (landscape): small circle, no hint
+    private var noStrip = false     // too low even for the player strip: pause stays in the dock
     private lateinit var circleSub: TextView
     private lateinit var hintText: TextView
     private lateinit var cancelBtn: TextView
@@ -252,7 +258,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun bordered(radius: Int = 12) = GradientDrawable().apply {
         setColor(0)
-        setStroke(dp(1), cLine)
+        setStroke(dp(1), cEdge)
         cornerRadius = dp(radius).toFloat()
     }
 
@@ -267,7 +273,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun tv(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
         this.text = text
-        textSize = size
+        textSize = maxOf(size, 12f)   // nothing smaller is readable outdoors
         setTextColor(color)
         typeface = if (bold) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
     }
@@ -352,6 +358,14 @@ class MainActivity : AppCompatActivity() {
                     androidx.core.view.WindowInsetsCompat.Type.ime()
             )
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val room = (resources.displayMetrics.heightPixels - bars.top - bars.bottom) / resources.displayMetrics.density
+            val low = room < 560 || insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())
+            if (low != tight || (room < 480) != noStrip) {
+                tight = low
+                noStrip = room < 480
+                sizeCircle()
+                paint()
+            }
             insets
         }
 
@@ -416,17 +430,17 @@ class MainActivity : AppCompatActivity() {
         val token = u.getQueryParameter("token").orEmpty().trim()
         val pin = u.getQueryParameter("pin").orEmpty().trim()
         if (url.isEmpty() || token.isEmpty()) {
-            LogBus.add(tr("ссылка-настройка неполная — нужны url и token", "setup link incomplete — url and token needed"))
+            note(tr("ссылка-настройка неполная — нужны url и token", "setup link incomplete — url and token needed"))
             return
         }
         // Только https и только с хостом: битая ссылка не должна затирать рабочий конфиг
         if (!url.startsWith("https://") || Uri.parse(url).host.isNullOrEmpty()) {
-            LogBus.add(tr("ссылка-настройка отклонена: нужен https-адрес с хостом", "setup link rejected: needs an https address with a host"))
+            note(tr("ссылка-настройка отклонена: нужен https-адрес с хостом", "setup link rejected: needs an https address with a host"))
             return
         }
         // Та же самая ссылка второй раз — ничего не менять и не рестартовать сервис
         if (url == Cfg.url && token == Cfg.token && (pin.isEmpty() || pin == Cfg.pin)) {
-            LogBus.add(tr("ссылка-настройка: конфиг уже такой — ничего не меняю", "setup link: config is already the same — changing nothing"))
+            note(tr("ссылка-настройка: конфиг уже такой — ничего не меняю", "setup link: config is already the same — changing nothing"))
             if (::onboardOverlay.isInitialized) onboardOverlay.visibility = View.GONE
             return
         }
@@ -461,6 +475,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ── главный экран: шапка · лента · круг · док ────────────────────────
+    // The user is looking at the screen: the answer belongs there, not only in the log.
+    private fun note(msg: String) {
+        LogBus.add(msg)
+        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    private fun iconBtn(icon: Int, desc: String, onClick: () -> Unit) = android.widget.ImageView(this).apply {
+        setImageResource(icon)
+        setColorFilter(cDim)
+        scaleType = android.widget.ImageView.ScaleType.CENTER
+        contentDescription = desc
+        setOnClickListener { onClick() }
+    }
+
     private fun buildMainScreen() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -473,11 +501,24 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         chipBtn = tv("▾ —", 13.5f, cPlay).apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        chipSub = tv("", 12f, cDim).apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(44)
             background = GradientDrawable().apply {
                 setColor(0); setStroke(dp(1), cPlay); cornerRadius = dp(16).toFloat()
             }
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            contentDescription = tr("текущий канал — тап открывает список", "current channel — tap to open the list")
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            addView(chipBtn)
+            addView(chipSub)
             setOnClickListener { openSheet() }
             // наследник старой кнопки «слушать крайнее»: свежайшее сообщение ЛЮБОЙ сессии
             setOnLongClickListener {
@@ -486,44 +527,28 @@ class MainActivity : AppCompatActivity() {
                 true
             }
         }
-        muteBtn = tv("🔇", 16f, cDim).apply {
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            contentDescription = tr("заглушить или включить микрофон", "mute or unmute the microphone")
-            setOnClickListener {
-                val svc = BridgeService.instance
-                if (svc == null || !BridgeService.running) { LogBus.add(tr("рация выключена", "radio is off")); return@setOnClickListener }
-                svc.toggleMicMute()
-            }
+        muteBtn = iconBtn(R.drawable.ic_mic, tr("микрофон включён — заглушить", "microphone is on — mute")) {
+            val svc = BridgeService.instance
+            if (svc == null || !BridgeService.running) note(tr("рация выключена", "radio is off")) else svc.toggleMicMute()
         }
-        val gear = tv("⚙", 18f, cDim).apply {
-            setPadding(dp(10), dp(4), dp(4), dp(4))
-            contentDescription = tr("настройки", "settings")
-            setOnClickListener { settingsOverlay.visibility = View.VISIBLE }
+        val gear = iconBtn(R.drawable.ic_settings, tr("настройки", "settings")) {
+            refreshServiceBtn()
+            settingsOverlay.visibility = View.VISIBLE
         }
         // v0.71: раскрыть/свернуть ВСЮ переписку одним тапом (пузыри по умолчанию — 3 строки)
-        val expandAllBtn = tv("⤢", 16f, cFaint).apply {
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            contentDescription = tr("раскрыть или свернуть всю переписку", "expand or collapse the whole conversation")
-            setOnClickListener {
-                feedExpandAll = !feedExpandAll
-                feedExpanded.clear()
-                setTextColor(if (feedExpandAll) cPlay else cFaint)
-                renderFeed(lastRows, lastOffline, force = true)
-            }
+        val expandAllBtn = iconBtn(R.drawable.ic_expand, tr("раскрыть или свернуть всю переписку", "expand or collapse the whole conversation")) {}
+        expandAllBtn.setOnClickListener {
+            feedExpandAll = !feedExpandAll
+            feedExpanded.clear()
+            expandAllBtn.setColorFilter(if (feedExpandAll) cPlay else cDim)
+            renderFeed(lastRows, lastOffline, force = true)
         }
-        head.addView(chipBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        head.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
-        head.addView(expandAllBtn)
-        voiceBtn = tv("🔈", 16f, cDim).apply {
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            contentDescription = tr("выключить или включить голос (переписка остаётся)", "turn voice off or on (conversation stays)")
-            setOnClickListener {
-                ensureService { svc -> svc.toggleVoiceOff() }
-            }
+        voiceBtn = iconBtn(R.drawable.ic_volume, tr("голос включён — выключить (переписка остаётся)", "voice is on — turn off (conversation stays)")) {
+            ensureService { svc -> svc.toggleVoiceOff() }
         }
-        head.addView(voiceBtn)
-        head.addView(muteBtn)
-        head.addView(gear)
+        val chipBox = FrameLayout(this).apply { addView(chip, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
+        head.addView(chipBox, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(4) })
+        for (b in listOf(expandAllBtn, voiceBtn, muteBtn, gear)) head.addView(b, LinearLayout.LayoutParams(dp(44), dp(48)))
 
         // лента-чат
         feedBox = LinearLayout(this).apply {
@@ -583,7 +608,8 @@ class MainActivity : AppCompatActivity() {
         fun stripBtn(label: String, desc: String, onClick: () -> Unit) = tv(label, 12f, cText).apply {
             background = bordered(10)
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            minHeight = dp(44)
+            setPadding(dp(6), 0, dp(6), 0)
             contentDescription = desc
             setOnClickListener { onClick() }
         }
@@ -613,20 +639,25 @@ class MainActivity : AppCompatActivity() {
 
         // круг-тангента: цвет и подпись = состояние рации
         circleBig = tv(tr("говорить", "talk"), 15f, cBg, bold = true).apply { gravity = Gravity.CENTER }
-        circleSub = tv("", 9.5f, cBg).apply { gravity = Gravity.CENTER; alpha = 0.75f }
+        circleSub = tv("", 13f, cBg).apply {
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         circle = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             background = circleBg(cPlay, cAccSoft)
             addView(circleBig)
             addView(circleSub)
-            contentDescription = tr("тангента: говорить, отправить, прервать", "the circle: talk, send, interrupt")
             setOnClickListener { circleTap() }
             setOnLongClickListener { powerToggle(); true }
         }
 
-        hintText = tv("", 10.5f, cFaint).apply {
+        hintText = tv("", 12f, cFaint).apply {
             gravity = Gravity.CENTER
+            // a large system font wraps the longer hints: keep both lines, so the circle stays put
+            if (resources.configuration.fontScale > 1.1f) { minLines = 2; maxLines = 2 }
             // v0.61 живёт: сравнение режимов отправки одним жестом с главного экрана
             setOnLongClickListener {
                 Cfg.autoSend = !Cfg.autoSend
@@ -639,25 +670,32 @@ class MainActivity : AppCompatActivity() {
                 true
             }
         }
-        cancelBtn = tv(tr("✕ отмена", "✕ cancel"), 11f, cDim).apply {
-            background = bordered(10)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+        cancelBtn = tv(tr("✕ отмена", "✕ cancel"), 13f, cText).apply {
+            background = bordered(12)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            setPadding(dp(10), 0, dp(10), 0)
             visibility = View.GONE
             contentDescription = tr("стереть черновик", "erase draft")
             setOnClickListener { BridgeService.instance?.onCancel() }
         }
         // v0.71: круг во время озвучки ставит паузу — «прервать и говорить» живёт здесь
-        talkBtn = tv(tr("🎙 прервать и говорить", "🎙 interrupt and talk"), 11f, cDim).apply {
-            background = bordered(10)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+        talkBtn = tv(tr("прервать и говорить", "interrupt and talk"), 13f, cText).apply {
+            background = bordered(12)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            setPadding(dp(10), 0, dp(10), 0)
             visibility = View.GONE
             contentDescription = tr("оборвать озвучку и диктовать", "cut off the voice and dictate")
             setOnClickListener { BridgeService.instance?.talkNow() }
         }
         // v1.66: reply to everyone who waits, one by one; visible only when two or more wait
-        replyAllBtn = tv(tr("↩ ответить всем (0)", "↩ reply to all (0)"), 11f, cPlay).apply {
-            background = bordered(10)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+        replyAllBtn = tv(tr("ответить всем (0)", "reply to all (0)"), 13f, cPlay).apply {
+            background = bordered(12)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(10), 0, dp(10), 0)
             visibility = View.GONE
             setOnClickListener {
                 val sv = BridgeService.instance?.takeIf { BridgeService.running } ?: return@setOnClickListener
@@ -666,33 +704,35 @@ class MainActivity : AppCompatActivity() {
         }
         // v0.71.1: подсказка и кнопки — ДВУМЯ рядами. Однострочный ряд «подсказка + отмена +
         // прервать» был шире экрана, и «прервать и говорить» уезжала за правый край (скрин юзера).
-        val btnRow = LinearLayout(this).apply {
+        btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            addView(cancelBtn)
-            addView(talkBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(10) })
-            addView(replyAllBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(10) })
+            addView(cancelBtn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)))
+            addView(talkBtn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)).apply { leftMargin = dp(10) })
+            addView(replyAllBtn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)).apply { leftMargin = dp(10) })
         }
         val pttZone = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(0, dp(8), 0, dp(6))
-            addView(circle, LinearLayout.LayoutParams(dp(148), dp(148)))
+            addView(circle, LinearLayout.LayoutParams(0, 0))
+            sizeCircle()
             addView(hintText, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(9) })
-            addView(btnRow, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+            // always 48dp: the circle must not move when the buttons come and go
+            addView(btnRow, LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)).apply { topMargin = dp(6) })
         }
 
-        // док: пауза · каналы · журнал
-        fun dockBtn(label: String, desc: String, onClick: () -> Unit) = tv(label, 12f, cDim).apply {
+        // док: пауза · каналы (журнал — в настройках, «отладка»)
+        fun dockBtn(label: String, desc: String, onClick: () -> Unit) = tv(label, 14f, cText).apply {
             background = bordered(12)
             gravity = Gravity.CENTER
-            setPadding(0, dp(9), 0, dp(9))
+            minHeight = dp(48)
             contentDescription = desc
             setOnClickListener { onClick() }
         }
-        dockPause = dockBtn(tr("⏸ пауза", "⏸ pause"), tr("пауза и продолжение", "pause and resume")) {
+        dockPause = dockBtn(tr("пауза", "pause"), tr("пауза и продолжение", "pause and resume")) {
             val svc = BridgeService.instance
-            if (svc == null || !BridgeService.running) { LogBus.add(tr("рация выключена", "radio is off")); return@dockBtn }
+            if (svc == null || !BridgeService.running) { note(tr("рация выключена", "radio is off")); return@dockBtn }
             when {
                 svc.isPaused() -> svc.resumePlayback()
                 svc.isPlaying() -> svc.pausePlayback()
@@ -707,10 +747,9 @@ class MainActivity : AppCompatActivity() {
             BridgeService.instance?.stopPlayback(false); true
         }
         val dockCh = dockBtn(tr("каналы", "channels"), tr("список каналов", "channel list")) { openSheet() }
-        val dockLog = dockBtn(tr("журнал", "log"), tr("журнал и отладка", "log and debug")) { debugOverlay.visibility = View.VISIBLE; renderLog() }
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            for ((i, b) in listOf(dockPause, dockCh, dockLog).withIndex()) {
+            for ((i, b) in listOf(dockPause, dockCh).withIndex()) {
                 addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (i > 0) leftMargin = dp(8) })
             }
         }
@@ -1092,19 +1131,36 @@ class MainActivity : AppCompatActivity() {
         // v1.43: читаю не тот канал, куда уйдёт голос — сказать это прямо на чипе
         val tgtSid = if (running) svc!!.replyTargetSid() else Cfg.replyTarget
         val viewing = if (viewSid.isNotEmpty() && viewSid != tgtSid && !SessionBook.isForgotten(this, viewSid))
-            tr("  ·  смотрю ", "  ·  viewing ") + feedName() else ""
+            tr("смотрю ", "viewing ") + feedName() else ""
         // v1.44 (ревью v1.43): набранное уходит в канал ленты, голос — адресату. Подсказка
         // поля называет, куда уйдёт текст, чтобы расхождение было видно до отправки
-        val hintNow = tr("в «", "to “") + feedName() + tr("»: написать…", "”: type…")
+        val hintNow = tr("в «", "to “") + feedName().let { if (it.length > 22) it.take(21) + "…" else it } + tr("»: написать…", "”: type…")
         if (textEdit.hint?.toString() != hintNow) textEdit.hint = hintNow
-        chipBtn.text = "▾ " + name + viewing + (if (Cfg.pickedSids.isNotEmpty()) "  ·  " + Cfg.pickedSids.split(",").count { it.isNotBlank() } + tr(" в работе", " active") else "")
+        chipBtn.text = "▾ " + name
+        val picked = Cfg.pickedSids.split(",").count { it.isNotBlank() }
+        chipSub.text = listOf(viewing, if (picked > 0) "$picked" + tr(" в работе", " active") else "").filter { it.isNotEmpty() }.joinToString(" · ")
+        chipSub.visibility = if (chipSub.text.isEmpty()) View.GONE else View.VISIBLE
+        (chipBtn.parent as View).contentDescription = tr("канал ", "channel ") + name + ". " + chipSub.text + tr(". Открыть список", ". Open the list")
 
         // микрофон-мьют в шапке
         val muted = running && svc!!.isMicMuted()
-        muteBtn.setTextColor(if (muted) cPlay else cFaint)
-        muteBtn.text = if (muted) tr("🔇 выкл", "🔇 off") else "🔇"
-        voiceBtn.setTextColor(if (Cfg.voiceOff) cPlay else cFaint)
-        voiceBtn.text = if (Cfg.voiceOff) tr("🔈 выкл", "🔈 off") else "🔈"
+        val micState = if (!running) "off" else if (muted) "muted" else "on"
+        if (muteBtn.tag != micState) {
+            muteBtn.tag = micState
+            muteBtn.alpha = if (running) 1f else 0.5f
+            muteBtn.setImageResource(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic)
+            muteBtn.setColorFilter(if (muted) cPlay else cDim)
+            muteBtn.contentDescription = if (!running) tr("микрофон: рация выключена", "microphone: the radio is off")
+                else if (muted) tr("микрофон заглушён — включить", "microphone is muted — unmute")
+                else tr("микрофон включён — заглушить", "microphone is on — mute")
+        }
+        if (voiceBtn.tag != Cfg.voiceOff) {
+            voiceBtn.tag = Cfg.voiceOff
+            voiceBtn.setImageResource(if (Cfg.voiceOff) R.drawable.ic_volume_off else R.drawable.ic_volume)
+            voiceBtn.setColorFilter(if (Cfg.voiceOff) cPlay else cDim)
+            voiceBtn.contentDescription = if (Cfg.voiceOff) tr("голос выключен — включить", "voice is off — turn on")
+                else tr("голос включён — выключить (переписка остаётся)", "voice is on — turn off (conversation stays)")
+        }
 
         // круг
         val draft = st.startsWith(tr("СЛУШАЮ · есть черновик", "LISTENING · draft in progress"))
@@ -1130,7 +1186,7 @@ class MainActivity : AppCompatActivity() {
                 big = tr("нет связи", "offline"); sub = tr("переподключаюсь…", "reconnecting…") }
             svc!!.isPaused() -> { key = "paused"; inner = cWarn; ring = 0x14FFFFFF; fg = cText
                 big = tr("пауза", "paused"); sub = tr("тап — дальше", "tap — continue") }
-            svc.isPlaying() -> { key = "play$playingWho"; inner = cLive; ring = cAccSoft; fg = cBg
+            svc.isPlaying() -> { key = "play$playingWho"; inner = cCard; ring = cPlay; fg = cText
                 big = tr("играю", "playing"); sub = playingWho }
             draft -> { key = "draft"; inner = cPlay; ring = cAccSoft; fg = cBg
                 big = tr("слушаю", "listening"); sub = tr("тап — отправить", "tap — send") }
@@ -1154,6 +1210,7 @@ class MainActivity : AppCompatActivity() {
             circleSub.setTextColor(fg)
             circleBig.text = big
             circleSub.text = sub
+            circle.contentDescription = "$big. $sub"
         }
 
         // подсказка + отмена
@@ -1168,20 +1225,25 @@ class MainActivity : AppCompatActivity() {
             st.startsWith(tr("СЛУШАЮ", "LISTENING")) -> tr("скажи «отправляй» — таймеров тишины нет", "say “send” — no silence timers")
             st.startsWith(tr("ЖДУ НАУШНИКИ", "WAITING FOR HEADPHONES")) -> tr("надень наушники или выключи «только в наушниках»", "put on headphones or turn off “headphones only”")
             st.startsWith(tr("ОТПРАВЛЕНО", "SENT")) -> tr("микрофон спит — кнопка гарнитуры тоже будит", "mic asleep — the headset button wakes it too")
-            else -> tr("долгий тап — выключить рацию", "long tap — turn the radio off")
+            name.isBlank() || name == "—" -> tr("тап по кругу — говорить", "tap the circle — talk")
+            else -> tr("скажешь в «", "you'll talk to “") + name + tr("»", "”")
         }
         cancelBtn.visibility =
             if (running && (svc!!.isListening() || svc.hasPendingDictation())) View.VISIBLE else View.GONE
         talkBtn.visibility =
             if (running && (svc!!.isPlaying() || svc.isPaused())) View.VISIBLE else View.GONE
+        talkBtn.text = if (cancelBtn.visibility == View.VISIBLE) tr("говорить", "talk") else tr("прервать и говорить", "interrupt and talk")
         val waitN = if (running) svc!!.waitingSids().size else 0
         if (running && svc!!.roundActive()) {
             replyAllBtn.text = tr("дальше › ${svc.roundStatus()}", "next › ${svc.roundStatus()}")
             replyAllBtn.visibility = View.VISIBLE
         } else if (waitN >= 2) {
-            replyAllBtn.text = tr("↩ ответить всем ($waitN)", "↩ reply to all ($waitN)")
+            replyAllBtn.text = tr("ответить всем ($waitN)", "reply to all ($waitN)")
             replyAllBtn.visibility = View.VISIBLE
         } else replyAllBtn.visibility = View.GONE
+        // in a low window an empty row gives its place to the conversation
+        btnRow.visibility = if (tight && cancelBtn.visibility != View.VISIBLE && talkBtn.visibility != View.VISIBLE &&
+            replyAllBtn.visibility != View.VISIBLE) View.GONE else View.VISIBLE
 
         // плашка «есть ответы»
         val held = if (running) svc!!.heldCount() else 0
@@ -1198,15 +1260,15 @@ class MainActivity : AppCompatActivity() {
         // док: подпись строго согласована с действием клика (ревью v0.69 — «▶ дальше»
         // при играющей озвучке делала паузу); в покое кнопка честно становится повтором
         dockPause.text = when {
-            !running -> tr("⏸ пауза", "⏸ pause")
-            svc!!.isPaused() || (svc.hasPendingDictation() && !svc.isPlaying()) -> tr("▶ дальше", "▶ resume")
-            svc.isPlaying() || svc.isListening() -> tr("⏸ пауза", "⏸ pause")
-            else -> tr("↻ повтор", "↻ replay")
+            !running -> tr("пауза", "pause")
+            svc!!.isPaused() || (svc.hasPendingDictation() && !svc.isPlaying()) -> tr("дальше", "resume")
+            svc.isPlaying() || svc.isListening() -> tr("пауза", "pause")
+            else -> tr("повтор", "replay")
         }
 
         // плеер
         val showStrip = running && (svc!!.isPlaying() || svc.isPaused())
-        playerStrip.visibility = if (showStrip) View.VISIBLE else View.GONE
+        playerStrip.visibility = if (showStrip && !noStrip) View.VISIBLE else View.GONE
         if (showStrip) {
             val pos = svc!!.positionMs()
             val dur = svc.durationMs()
@@ -1522,8 +1584,8 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val cap = tv(who, 9.5f, if (r.note.startsWith("⚠")) cWarn else cFaint).apply {
-                maxWidth = maxW
+            val cap = tv(who, 9.5f, if (r.note.startsWith("⚠")) cAlert else cFaint).apply {
+                maxWidth = maxW - dp(90)   // leaves room for the play and copy buttons
                 if (r.out) gravity = Gravity.END
             }
             capRow.addView(cap, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
@@ -1541,7 +1603,8 @@ class MainActivity : AppCompatActivity() {
                 contentDescription = tr("копировать текст сообщения", "copy message text")
                 setOnClickListener { copyDialog(r.text) }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-            val body = tv(r.text, 13f, cText).apply {
+            val body = tv(r.text, 15f, cText).apply {
+                typeface = Typeface.DEFAULT
                 maxWidth = maxW
                 setPadding(0, dp(2), 0, 0)
             }
@@ -1575,10 +1638,6 @@ class MainActivity : AppCompatActivity() {
                 topMargin = dp(6)
             })
         }
-        feedBox.addView(tv(tr("тап — раскрыть/свернуть · ▶ — послушать · долгий — отсюда и дальше · в раскрытом долгий по тексту — выделить", "tap — expand/collapse · ▶ — listen · long press — from here on · when expanded, long press on text — select"), 9.5f, cFaint).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, 0)
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         if (feedStick) feedScroll.post { feedScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
@@ -1613,7 +1672,8 @@ class MainActivity : AppCompatActivity() {
             fun sheetBtn(label: String, weight: Float, onTap: () -> Unit) =
                 tv(label, 11.5f, cDim).apply {
                     background = bordered(10)
-                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    setPadding(dp(4), 0, dp(4), 0)
+                    minHeight = dp(44)
                     gravity = Gravity.CENTER
                     maxLines = 1
                     val lp = LinearLayout.LayoutParams(0, WRAP_CONTENT, weight)
@@ -1623,18 +1683,18 @@ class MainActivity : AppCompatActivity() {
                     setOnClickListener { onTap() }
                 }
             // v1.09 (слово юзера: «вернуть нужны не все, а конкретные — галочками»)
-            addView(sheetBtn(tr("✎ править", "✎ edit"), 1.1f) {
+            addView(sheetBtn(tr("править", "edit"), 1.1f) {
                 sheetEditMode = !sheetEditMode
                 if (sheetEditMode) { lastSessionsFetch = 0L; fetchSessions() }
                 rebuildSheet()
             }.apply { contentDescription = tr("выбрать галочками, какие каналы держать в списке", "tick which channels to keep in the list") })
             // v1.03 (слово юзера: «не вижу кнопку обновления списка каналов»)
-            addView(sheetBtn(tr("↻ обновить", "↻ refresh"), 1.15f) {
+            addView(sheetBtn(tr("обновить", "refresh"), 1.15f) {
                 lastSessionsFetch = 0L
                 fetchSessions()
                 LogBus.add(tr("список каналов обновляется с сервера", "channel list is refreshing from the server"))
             })
-            addView(sheetBtn(tr("✕ закрыть", "✕ close"), 1.1f) { sheetOverlay.visibility = View.GONE })
+            addView(sheetBtn(tr("закрыть", "close"), 1.1f) { sheetOverlay.visibility = View.GONE })
         }
         val listScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = true
@@ -1650,6 +1710,7 @@ class MainActivity : AppCompatActivity() {
             }
             setPadding(dp(16), dp(10), dp(16), dp(22))
             addView(closeRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            (closeRow.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(10)
             addView(listScroll, LinearLayout.LayoutParams(
                 MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.62f).toInt()
             ))
@@ -1894,15 +1955,17 @@ class MainActivity : AppCompatActivity() {
             val stTxt: String; val stCol: Int
             when {
                 e.muted -> { stTxt = tr("выключен", "off"); stCol = cFaint }
-                deaf -> { stTxt = tr("не слушает", "not listening"); stCol = cWarn }
+                deaf -> { stTxt = tr("не слушает", "not listening"); stCol = cAlert }
                 working -> { stTxt = tr("работает", "working") + (if (mins > 0) tr(" · $mins мин", " · $mins min") else ""); stCol = cPlay }
                 else -> { stTxt = tr("ответил · ", "replied · ") + timeAgo(e.lastTs); stCol = cFaint }
             }
             // v0.82 (вопрос юзера: «объясни, что значат иконки»): подписи СЛОВАМИ.
             // Значки на ходу нечитаемы и требуют памяти — слово объясняет себя само.
-            val replyBtn = tv(tr("ответить", "reply"), 11.5f, if (target) cPlay else cDim).apply {
-                background = bordered(8)
-                setPadding(dp(8), dp(4), dp(8), dp(4))
+            val replyBtn = tv(tr("ответить", "reply"), 13f, if (target) cPlay else cDim).apply {
+                background = bordered(10)
+                gravity = Gravity.CENTER
+                minHeight = dp(44)
+                setPadding(dp(14), 0, dp(14), 0)
                 contentDescription = tr("отвечать в этот канал прямо сейчас", "reply to this channel right now")
                 setOnClickListener {
                     sheetOverlay.visibility = View.GONE
@@ -1913,9 +1976,11 @@ class MainActivity : AppCompatActivity() {
             }
             // v0.82 (слово юзера: «хочу выбрать пару каналов из пяти и ВИДЕТЬ, какие»).
             // Набор: пусто = слышу всех; иначе слышны ровно отмеченные.
-            val soloBtn = tv(if (solo) tr("✓ в работе", "✓ active") else tr("в работу", "make active"), 11.5f, if (solo) cPlay else cDim).apply {
-                background = if (solo) rounded(cAccSoft, 8) else bordered(8)
-                setPadding(dp(8), dp(4), dp(8), dp(4))
+            val soloBtn = tv(if (solo) tr("✓ в работе", "✓ active") else tr("в работу", "make active"), 13f, if (solo) cPlay else cDim).apply {
+                background = if (solo) rounded(cAccSoft, 10) else bordered(10)
+                gravity = Gravity.CENTER
+                minHeight = dp(44)
+                setPadding(dp(14), 0, dp(14), 0)
                 contentDescription = tr("добавить канал в работу или убрать из неё", "add the channel to active or remove it")
                 setOnClickListener {
                     val svc = BridgeService.instance
@@ -3659,6 +3724,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         buildAdvanced()
+        col.addView(serviceBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
 
         col.addView(tv("claudio code " + BridgeService.APP_VERSION, 10.5f, cFaint).apply {
             setPadding(dp(2), dp(18), 0, 0)
@@ -3712,7 +3778,7 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
         advBox.addView(advBtn(tr("сохранить и перезапустить", "save and restart")) {
             saveFields()
-            if (BridgeService.running) restartService() else LogBus.add(tr("настройки сохранены", "settings saved"))
+            if (BridgeService.running) restartService() else note(tr("настройки сохранены", "settings saved"))
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
         advBox.addView(advBtn(tr("тест связи", "test connection")) { testRelay() },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
@@ -3753,10 +3819,10 @@ class MainActivity : AppCompatActivity() {
             try {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 if (pm.isIgnoringBatteryOptimizations(packageName)) {
-                    LogBus.add(tr("фоновая работа уже разрешена", "background work is already allowed"))
+                    note(tr("фоновая работа уже разрешена", "background work is already allowed"))
                 } else if (BuildConfig.FLAVOR == "store") {
                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    LogBus.add(tr("найди это приложение в списке и разреши работу в фоне", "find this app in the list and allow background work"))
+                    note(tr("найди это приложение в списке и разреши работу в фоне", "find this app in the list and allow background work"))
                 } else {
                     startActivity(
                         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
@@ -3773,7 +3839,6 @@ class MainActivity : AppCompatActivity() {
             main.postDelayed({ refreshServiceBtn() }, 600)
         }
         refreshServiceBtn()
-        advBox.addView(serviceBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
         advBox.addView(advBtn(tr("показать первый запуск", "show first launch")) {
             settingsOverlay.visibility = View.GONE
             onboardOverlay.visibility = View.VISIBLE
@@ -3782,7 +3847,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshServiceBtn() {
         if (::serviceBtn.isInitialized)
-            serviceBtn.text = if (BridgeService.running) tr("остановить сервис", "stop service") else tr("запустить сервис", "start service")
+            serviceBtn.text = if (BridgeService.running) tr("выключить рацию", "turn the radio off") else tr("включить рацию", "turn the radio on")
     }
 
     private var langSwitch: Switch? = null
@@ -3903,7 +3968,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(10), dp(14), dp(10), dp(14))
             setOnClickListener {
                 if (Cfg.token.isEmpty()) {
-                    LogBus.add(tr("сначала настрой релей — шаги выше", "set up the relay first — steps above"))
+                    note(tr("сначала настрой релей — шаги выше", "set up the relay first — steps above"))
                 } else {
                     onboardOverlay.visibility = View.GONE
                     ensureService { it.talkNow() }
@@ -3940,7 +4005,7 @@ class MainActivity : AppCompatActivity() {
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val txt = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
-            if (txt.isEmpty()) { LogBus.add(tr("буфер пуст", "clipboard is empty")); return }
+            if (txt.isEmpty()) { note(tr("буфер пуст", "clipboard is empty")); return }
             if (txt.startsWith("{")) {
                 val o = JSONObject(txt)
                 if (o.has("url")) urlEdit.setText(o.getString("url"))
@@ -3949,7 +4014,7 @@ class MainActivity : AppCompatActivity() {
             } else if (txt.startsWith("claudio://")) {
                 val uu = Uri.parse(txt)
                 if (!"setup".equals(uu.host, true)) {
-                    LogBus.add(tr("не разобрал ссылку — нужен вид claudio://setup?url=…&token=…", "couldn't parse the link — it must look like claudio://setup?url=…&token=…"))
+                    note(tr("не разобрал ссылку — нужен вид claudio://setup?url=…&token=…", "couldn't parse the link — it must look like claudio://setup?url=…&token=…"))
                     return
                 }
                 handleDeepLink(Intent(Intent.ACTION_VIEW, uu))
@@ -3962,10 +4027,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     p.size == 2 -> {
                         urlEdit.setText(p[0].trim()); tokenEdit.setText(p[1].trim())
-                        LogBus.add(tr("пин не найден в строке — впиши отпечаток сертификата вручную", "pin not found in the string — enter the certificate fingerprint by hand"))
+                        note(tr("пин не найден в строке — впиши отпечаток сертификата вручную", "pin not found in the string — enter the certificate fingerprint by hand"))
                     }
                     else -> {
-                        LogBus.add(tr("не разобрал строку — нужен формат адрес|токен|пин", "couldn't parse the string — format must be address|token|pin"))
+                        note(tr("не разобрал строку — нужен формат адрес|токен|пин", "couldn't parse the string — format must be address|token|pin"))
                         return
                     }
                 }
@@ -3973,10 +4038,11 @@ class MainActivity : AppCompatActivity() {
                 tokenEdit.setText(txt)
             }
             saveFields()
-            LogBus.add(tr("конфиг вставлен и сохранён", "config pasted and saved"))
+            note(tr("конфиг вставлен и сохранён", "config pasted and saved"))
             if (Cfg.token.isNotEmpty()) onboardOverlay.visibility = View.GONE
         } catch (e: Exception) {
-            LogBus.add(tr("не разобрал буфер: ${e.message}", "couldn't parse the clipboard: ${e.message}"))
+            // the parser quotes its input, and the input holds the key: never show the message
+            note(tr("не разобрал буфер: скопируй конфиг целиком", "couldn't parse the clipboard: copy the whole config"))
         }
     }
 
@@ -3990,25 +4056,51 @@ class MainActivity : AppCompatActivity() {
         if (missing.isNotEmpty()) ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1)
     }
 
+    /** The circle does not grow with the system font, so its text may grow only a little, and not at all when it is small. */
+    private fun sizeCircle() {
+        val big = !tight && resources.configuration.screenHeightDp >= 740
+        val side = if (tight) 96 else if (big) 164 else 136
+        val fs = if (big) resources.configuration.fontScale.coerceAtMost(1.1f) else 1f
+        val dip = android.util.TypedValue.COMPLEX_UNIT_DIP
+        circleBig.setTextSize(dip, if (tight) 13f else if (big) 20f * fs else 17f)
+        circleSub.setTextSize(dip, 13f * fs)
+        circleSub.visibility = if (tight) View.GONE else View.VISIBLE
+        hintText.visibility = if (tight) View.GONE else View.VISIBLE
+        val pad = dp(if (tight) 5 else 14)
+        circle.setPadding(pad, 0, pad, 0)
+        circle.layoutParams = circle.layoutParams.apply { width = dp(side); height = dp(side) }
+    }
+
     private fun testRelay() {
         if (::urlEdit.isInitialized) saveFields()   // тест идёт на то, что в полях, как раньше
         val client = try { Net.client(Cfg.pin) } catch (e: Exception) {
-            LogBus.add(tr("кривой пин: ${e.message}", "bad pin: ${e.message}")); return
+            note(tr("кривой пин в настройках", "bad pin in settings")); return
         }
         val req = try {
             Request.Builder().url("${Cfg.url}/status?token=${Cfg.token}").build()
         } catch (e: Exception) {
-            LogBus.add(tr("кривой адрес: ${e.message}", "bad address: ${e.message}")); return
+            note(tr("кривой адрес в настройках", "bad address in settings")); return
         }
         LogBus.add(tr("проверяю ${Cfg.url} …", "checking ${Cfg.url} …"))
         client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                main.post { LogBus.add(tr("НЕТ СВЯЗИ: ${e.message}", "NO CONNECTION: ${e.message}")) }
+                main.post {
+                    LogBus.add(tr("НЕТ СВЯЗИ: ${e.message}", "NO CONNECTION: ${e.message}"))
+                    if (!isDestroyed) note(tr("НЕТ СВЯЗИ с сервером, подробности в журнале", "NO CONNECTION to the server, details in the log"))
+                }
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string()?.take(200)
-                main.post { LogBus.add(tr("релей ответил: $body", "relay replied: $body")) }
+                val code = response.code
+                main.post {
+                    LogBus.add(tr("релей ответил: $body", "relay replied: $body"))
+                    if (!isDestroyed) note(when (code) {
+                        200 -> tr("связь есть", "connected")
+                        401, 403 -> tr("сервер не принял ключ", "the server did not accept the key")
+                        else -> tr("сервер ответил ошибкой $code", "the server answered with error $code")
+                    })
+                }
             }
         })
     }

@@ -5179,7 +5179,7 @@ class BridgeService : Service() {
     fun roundActive(): Boolean = roundSid != null
 
     fun roundStatus(): String =
-        roundSid?.let { "${nameOf(it)} (${roundTotal - roundQueue.size}/$roundTotal)" }.orEmpty()
+        roundSid?.let { "${roundTotal - roundQueue.size}/$roundTotal · ${nameOf(it)}" }.orEmpty()
 
     // v1.53 (слово юзера 25.10: «убирай»): в круг не берём каналы, молчащие больше суток —
     // набор копит старьё, а круг из устаревших сессий — потеря времени на ходу.

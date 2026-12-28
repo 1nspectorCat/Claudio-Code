@@ -10,8 +10,8 @@ want to step in by hand.
 left, your messages on the right marked "sent". Bubbles are folded to three lines.
 - tap a bubble — expand or fold it;
 - the ▶ icon on a reply — listen to it;
-- long press a reply — play from that point on;
-- the arrows in the header (⤢) — expand or fold the whole conversation at once.
+- long press a reply — a menu: copy the text or listen from that point on;
+- the arrows in the header — expand or fold the whole conversation at once.
 
 The conversation is also kept on the phone, so it survives a relay restart (the relay keeps
 history only in memory).
@@ -19,16 +19,19 @@ history only in memory).
 **The circle is both the talk button and the status.** Its colour and label tell you what is
 going on:
 - "online" — tap to open the microphone;
-- "listening" — speak; a tap sends what you said;
-- "playing" — a reply is playing; tap to pause, tap again to resume from the same spot;
+- "listening" (a solid orange circle) — speak; a tap sends what you said;
+- "playing" (a dark circle with an orange ring) — a reply is playing; tap to pause, tap again to resume from the same spot;
 - "reply · name" — a gap between two channels; a tap answers the one that just finished;
 - "sent", "mic asleep", "offline", "waiting for headphones" — what they say;
 - LONG press on the circle — turn the whole radio on or off.
 
 Below the circle: a hint (LONG press it to switch the send mode — on silence or only by the
-word and buttons; sending on silence needs hands-free mode or whisper), a "✕ cancel" button while you dictate and "🎙 interrupt and speak" while a reply plays.
+word and buttons; sending on silence needs hands-free mode or whisper), a "✕ cancel" button while you dictate and "interrupt and talk" while a reply plays.
 
-**Dock at the bottom:** pause/resume (when idle — replay the last reply), channels, log.
+**Dock at the bottom:** pause/resume (when idle — replay the last reply) and channels. The log is in
+settings, under "debug"; the button that turns the radio on or off is there too.
+On a low screen (phone turned sideways, keyboard open) the circle is smaller, and the seek and speed
+controls may be hidden.
 
 ## Channels
 
