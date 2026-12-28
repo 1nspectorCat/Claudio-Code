@@ -76,6 +76,40 @@ class PlaybackLossTest {
         }
     }
 
+    /** "1 of 2" counts messages, not their parts; one message alone shows nothing. */
+    @Test fun counterShowsHowManyMessagesWait() {
+        fun p(m: String, n: Int, of: Int) = JSONObject().put("type", "voice").put("session", "Y").put("proj", "y")
+            .put("audio", "/audio/$m$n.ogg").put("ts", 1000L).put("part", n).put("parts", of).put("msgid", m)
+        BridgeService.running = true   // onDestroy takes it back
+        fun label(): String {
+            val act = Robolectric.buildActivity(MainActivity::class.java).create()
+            MainActivity::class.java.getDeclaredMethod("paint").apply { isAccessible = true }.invoke(act.get())
+            val v = MainActivity::class.java.getDeclaredField("playerLabel").apply { isAccessible = true }.get(act.get()) as android.widget.TextView
+            return v.text.toString().also { act.destroy() }
+        }
+        val q = get<ArrayDeque<JSONObject>>("playQueue")
+        q.addLast(p("a", 1, 2)); q.addLast(p("a", 2, 2))
+        assertEquals("", svc.queueCount())
+        play(p("b", 1, 1))
+        until("the first message plays") { svc.isPlaying() && q.size == 2 }
+        assertEquals(tr("1 из 2", "1 of 2"), svc.queueCount())
+        assertTrue(label(), label().endsWith(tr("1 из 2", "1 of 2")))
+        q.addLast(p("c", 1, 1))
+        assertEquals(tr("1 из 3", "1 of 3"), svc.queueCount())
+        svc.stopPlayback()
+        assertEquals("", svc.queueCount())
+        play(p("d", 1, 1))
+        until("a message alone plays") { svc.isPlaying() && q.isEmpty() && get<Any?>("loading") == null }
+        assertEquals("", svc.queueCount())
+        q.addLast(p("e", 1, 1))
+        BridgeService::class.java.getDeclaredMethod("playNext").apply { isAccessible = true }.invoke(svc)
+        until("the next one plays") { svc.isPlaying() && q.isEmpty() && get<Any?>("loading") == null }
+        assertEquals(tr("2 из 2", "2 of 2"), svc.queueCount())
+        svc.playFrom("Y", "y", listOf("/audio/f1.ogg" to 1000L, "/audio/f2.ogg" to 1000L, "/audio/g1.ogg" to 2000L))   // "play from here": two messages
+        until("the feed plays") { svc.isPlaying() && q.size == 2 && get<Any?>("loading") == null }
+        assertEquals(tr("1 из 2", "1 of 2"), svc.queueCount())
+    }
+
     @Test fun pickedPartThatDidNotDownloadWaitsAgain() {
         audioCode = 503
         get<ArrayDeque<JSONObject>>("heldQueue").addLast(part())

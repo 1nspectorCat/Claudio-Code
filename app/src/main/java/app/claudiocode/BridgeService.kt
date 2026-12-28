@@ -1834,6 +1834,7 @@ class BridgeService : Service() {
         paused = false
         flushCueQueue()      // v1.13: см. resumePlayback — иначе отложенное молчит вечно
         currentSid = null
+        runMsgs.clear()
         playQueue.clear()
         fileQueue.clear()
         roundHeld.clear()
@@ -1915,6 +1916,17 @@ class BridgeService : Service() {
             micAsleep -> tr("ОТПРАВЛЕНО · микрофон спит · жми, чтобы сказать ещё", "SENT · mic asleep · press to say more")
             else -> tr("НА СВЯЗИ", "ONLINE")
         }
+    }
+
+    // v1.76: "1 of 2" on the screen — messages, not parts; the count starts anew when the queue runs empty
+    private val runMsgs = LinkedHashSet<String>()
+    private fun msgKey(o: JSONObject) = if (o.optInt("sel") > 0) "sel${o.optInt("sel")}/${o.optLong("ts")}"
+        else o.optString("session") + "/" + o.optString("msgid").ifEmpty { o.optString("ts") }
+
+    fun queueCount(): String {
+        if (runMsgs.isEmpty() || roundActive()) return ""   // a round shows its own count
+        val all = (runMsgs + playQueue.map { msgKey(it) }).size
+        return if (all < 2) "" else tr("${runMsgs.size} из $all", "${runMsgs.size} of $all")
     }
 
     fun isListening(): Boolean = listening
@@ -3431,6 +3443,7 @@ class BridgeService : Service() {
                 lastPartsTotal = lastPartNum
             }
             currentSid = null
+            runMsgs.clear()
             if (playing || batch.isNotEmpty()) {
                 if (batch.isNotEmpty()) { lastBatch = batch.toList(); batch = mutableListOf() }
                 playing = false
@@ -3609,6 +3622,7 @@ class BridgeService : Service() {
                 }
             }
         }
+        runMsgs.add(msgKey(o))
         currentSid = o.optString("session")
         lastPartNum = o.optInt("part", 1)          // v0.42: знаем, докачано ли сообщение
         lastPartsTotal = o.optInt("parts", 1)

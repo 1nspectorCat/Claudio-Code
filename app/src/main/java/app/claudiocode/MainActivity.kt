@@ -1213,7 +1213,8 @@ class MainActivity : AppCompatActivity() {
             if (dur > 0 && !userScrubbing) {
                 scrubBar.progress = (pos.toFloat() / dur * 1000).toInt().coerceIn(0, 1000)
             }
-            playerLabel.text = (if (svc.isPaused()) tr("пауза · ", "paused · ") else tr("играю · ", "playing · ")) + fmt(pos) + " / " + fmt(dur)
+            val count = svc.queueCount().let { if (it.isEmpty()) "" else " · $it" }
+            playerLabel.text = (if (svc.isPaused()) tr("пауза · ", "paused · ") else tr("играю · ", "playing · ")) + fmt(pos) + " / " + fmt(dur) + count
             val cur = "%.1f×".format(Cfg.speed)
             if (speedLabel.text != cur) speedLabel.text = cur
         }
