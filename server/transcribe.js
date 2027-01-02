@@ -461,6 +461,9 @@ function cleanup(utt, keep) {
 // Speech recorded while the server was finalizing the previous utterance used
 // to be deleted (or delivered as a 10-min ghost). Re-home it into a follow-up
 // utterance instead; the short orphan flush delivers it within ~30s.
+// Counted from the last piece, not from the finalize: after an empty send word the phone may go on recording under the
+// closed id for as long as the user speaks (a fixed minute deleted 89 s of speech).
+const STRAGGLER_MS = 600000;
 function rehomeStraggler(utt, f, seq, info) {
   // Every finished message is followed by one more: `r`, `rr`... A piece that was already read there is a repeat.
   let rid = `${utt}r`, repeat = seq < info.erased;
@@ -479,6 +482,7 @@ function rehomeStraggler(utt, f, seq, info) {
     // v1.42 (ревью): метка «обрезан посреди речи» едет вместе с сегментом — хвост не теряет защиту
     try { fs.renameSync(cutMark(utt, seq), cutMark(rid, seq)); } catch (_) {}
     fs.renameSync(path.join(UTT_DIR, f), path.join(UTT_DIR, `${rid}_${String(seq).padStart(3, '0')}.wav`));
+    info.at = Date.now();
     log(`utt ${utt} seg ${seq}: arrived after finalize — re-homed to ${rid}`);
   } catch (e) {
     log(`rehome err ${f}: ${e.message}`);
@@ -523,8 +527,8 @@ async function tick() {
         if (doneInfo) {
           // straggler of a finished utterance: fresh speech after a send-word
           // finalize is the start of the NEXT message — keep it. Cancelled or
-          // stale (>60s) leftovers are garbage.
-          const fresh = Date.now() - doneInfo.at < 60000;
+          // stale leftovers are garbage.
+          const fresh = Date.now() - doneInfo.at < STRAGGLER_MS;
           let size = 0;
           try { size = fs.statSync(full).size; } catch (_) {}
           // v1.42 (ревью): финальный сегмент со звуком — тоже речь (телефон отправил хвост в

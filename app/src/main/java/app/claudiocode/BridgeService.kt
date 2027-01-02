@@ -2258,7 +2258,7 @@ class BridgeService : Service() {
             }
         } else if (Cfg.replyTarget == sid) {
             // адресат не должен убегать ЗА пределы набора — иначе говоришь туда, чего не слышишь
-            Cfg.replyTarget = picked().firstOrNull() ?: ""
+            Cfg.replyTarget = SessionBook.freshest(picked()) ?: picked().firstOrNull() ?: ""
             manualPinTs = 0L
             Cfg.save(this)
             ensureTargetCues()
@@ -2384,7 +2384,7 @@ class BridgeService : Service() {
         val sid = replyTargetSid()
         if (sid.isEmpty()) return "—"
         return SessionBook.all().firstOrNull { it.sid == sid }?.proj?.ifEmpty { sid.take(8) }
-            ?: lastProj ?: sid.take(8)
+            ?: lastProj?.takeIf { sid == lastSession } ?: sid.take(8)
     }
 
     // ── playback position API (for the on-screen scrubber) ─────────────────
@@ -2968,6 +2968,8 @@ class BridgeService : Service() {
                     kickPlayback()
                     return
                 }
+                // Field 31.12: an empty "send" closes the id on the server; speech recorded under it later was lost
+                if (o.optString("utt") == uttId) rotateReq = true
                 if (System.currentTimeMillis() - lastEmptyCueTs > 60000 && (!playing || paused) && !justSent) {
                     lastEmptyCueTs = System.currentTimeMillis()
                     cue(tr("ничего не расслышал", "didn't catch anything"))   // v0.88/0.90: не поверх ответа и не сразу после «ушло»
@@ -3012,6 +3014,9 @@ class BridgeService : Service() {
             // Текст команды в сессию НЕ уходил — отвечаем на неё сами.
             "utt_cmd" -> {
                 clearUttAck(o.optString("utt"))
+                // the open id may be older than the words in it: a silent recording keeps its id through a reply
+                val cmdBegan = uttDict.remove(o.optString("utt"))
+                    ?: if (o.optString("utt") == uttId) listenStartedAt else o.optString("utt").toLongOrNull(36) ?: 0L
                 capPartUtts.remove(o.optString("utt")); uttDict.remove(o.optString("utt"))   // v1.41: не копим метки
                 // команда закрыла utt на сервере — следующая мысль обязана уехать в НОВЫЙ,
                 // иначе сервер выбросит её как хвост завершённого (done-ring transcribe.js)
@@ -3049,7 +3054,11 @@ class BridgeService : Service() {
                         // v1.67 (owner 25.11: «отбой → „ответь X, дальше Y“ again, endlessly»): releaseBoundary
                         // clears boundarySid, and with answeredCurrent still false playNext reopened the same gap
                         // for X. A skipped session counts as handled, so Y plays without a second invitation.
-                        if (skipping) { answeredCurrent = true; lastSession?.let { waitingSince.remove(it) } }
+                        // v1.78 (owner 31.12): the same when nothing waits yet — Y came a minute later and he
+                        // was invited to answer X again. Not when a newer reply has sounded since that dictation began.
+                        // X stays among those who wait for a reply: only a skip in the gap drops it.
+                        if (skipping || cmdBegan >= speakerStartTs) answeredCurrent = true
+                        if (skipping) lastSession?.let { waitingSince.remove(it) }
                         main.postDelayed({ if (alive) sleepAfterSend() }, 300)
                         roundIdle()   // v1.52: «отбой» в круге = «дальше» (само слово уже речь, черновик не различить)
                     }
@@ -3092,6 +3101,7 @@ class BridgeService : Service() {
                             // the waiting channel of the gap, else any other one still heard
                             if (Cfg.replyTarget.isEmpty() || Cfg.replyTarget == sid) {
                                 val next = boundarySid?.takeIf { it != sid && audible(it) }
+                                    ?: SessionBook.freshest(picked() - sid)
                                     ?: picked().firstOrNull { it != sid }
                                     ?: SessionBook.all().firstOrNull { it.sid != sid && audible(it.sid) }?.sid ?: ""
                                 Cfg.replyTarget = next

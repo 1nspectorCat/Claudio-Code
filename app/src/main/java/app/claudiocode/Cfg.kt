@@ -150,6 +150,11 @@ object SessionBook {
         } catch (_: Exception) {}
     }
 
+    // The picked set keeps sessions closed long ago; the book holds the live ones.
+    @Synchronized
+    fun freshest(sids: Collection<String>): String? =
+        sids.mapNotNull { map[it] }.maxByOrNull { it.lastTs }?.sid
+
     @Synchronized
     fun seen(ctx: Context, sid: String, proj: String, ts: Long): Entry {
         // удалённый канал не воскрешаем старой историей — только новым ответом

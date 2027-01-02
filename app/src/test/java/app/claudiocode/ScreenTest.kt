@@ -227,4 +227,45 @@ class ScreenTest {
         find(view("onboardOverlay"))!!.performClick()
         assertTrue(ShadowToast.getTextOfLatestToast().orEmpty().contains(tr("сначала настрой", "set up the relay first")))
     }
+
+    // 29.12: the first picked channel was a session closed in September: it is gone from the book
+    private fun radioOff(last: String?) {
+        BridgeService.running = false; BridgeService.instance = null
+        Cfg.replyTarget = ""; Cfg.pickedSids = "dead0000,s2"
+        activity.getSharedPreferences("bridge", 0).edit().putString("lastSession", last).commit()
+    }
+    @Test fun beforeStartTheScreenShowsTheLastPlayedChannel() { radioOff("s2")
+        Cfg.pickedSids = "dead0000,s1,s2"; assertEquals("s2", call("currentSid")) }
+    @Test fun beforeStartAChannelOutsideThePickedSetIsNotShown() { radioOff("s1"); assertEquals("s2", call("currentSid")) }
+    @Test fun beforeStartADeadPickedChannelIsNotShown() { radioOff(null); assertEquals("s2", call("currentSid")) }
+
+    @Test fun typedTextFollowsTheAddresseeAtOnce() {
+        field(activity, "feedSid").set(activity, "dead0000")
+        call("paint")
+        assertTrue((view("textEdit") as TextView).hint.toString(), "shop-backend" in (view("textEdit") as TextView).hint)
+        assertEquals("s1", field(activity, "feedSid").get(activity))
+    }
+
+    @Test fun channelListKnowsThePickedOnesBeforeStart() {
+        radioOff(null); call("rebuildSheet")
+        val head = ((view("sheetList") as ViewGroup).getChildAt(0) as TextView).text.toString()
+        assertTrue(head, "mobile-app" in head)
+    }
+
+    @Test fun unknownAddresseeIsNotCalledByAnotherName() {
+        Cfg.replyTarget = "dead0000"
+        assertEquals("dead0000", svc.replyTargetName())
+    }
+
+    @Test fun droppingAChannelNeverHandsTheVoiceToADeadOne() {
+        Cfg.pickedSids = "dead0000,s2,s1"; Cfg.replyTarget = "s1"
+        svc.togglePicked("s1")
+        assertEquals("s2", Cfg.replyTarget)
+    }
+
+    @Test fun inputRowButtonsAreNotCut() {
+        state(); show("input_row")
+        val row = view("textEdit").parent as ViewGroup
+        for (i in 0 until row.childCount) assertTrue("child $i top ${row.getChildAt(i).top}", row.getChildAt(i).top >= 0)
+    }
 }

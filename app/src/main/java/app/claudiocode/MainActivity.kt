@@ -796,6 +796,7 @@ class MainActivity : AppCompatActivity() {
         val textRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
+            isBaselineAligned = false   // it pushed the taller button up, out of the row
             addView(textEdit, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(clipBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
             addView(textSendBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
@@ -1126,6 +1127,9 @@ class MainActivity : AppCompatActivity() {
             lastTargetEpoch = ep
         }
 
+        // typed text goes to the open page: it must not lag behind the addressee by the 4 s feed tick
+        if (feedSid != currentSid()) refreshFeed(true)
+
         // канал-чип
         val name = if (running) svc!!.replyTargetName() else feedName()
         // v1.43: читаю не тот канал, куда уйдёт голос — сказать это прямо на чипе
@@ -1320,10 +1324,12 @@ class MainActivity : AppCompatActivity() {
         // на каждом запуске приложения, потому что оставался адресатом или «последним игравшим».
         fun ok(s: String) = s.isNotEmpty() && !SessionBook.isForgotten(this, s)
         if (ok(Cfg.replyTarget)) return Cfg.replyTarget
-        Cfg.pickedSids.split(",").map { it.trim() }.firstOrNull { ok(it) }?.let { return it }
-        // сервис выключен: движок персистит lastSession в prefs при каждом воспроизведении
+        // сервис выключен: движок персистит lastSession в prefs при каждом воспроизведении.
+        // Inside the picked set it goes first: else the page jumps when the radio starts
         val last = getSharedPreferences("bridge", MODE_PRIVATE).getString("lastSession", "") ?: ""
-        if (ok(last)) return last
+        val picked = Cfg.pickedSids.split(",").map { it.trim() }.filter { ok(it) }
+        if (ok(last) && !SessionBook.isMuted(last) && (picked.isEmpty() || last in picked)) return last
+        (SessionBook.freshest(picked) ?: picked.firstOrNull())?.let { return it }
         return SessionBook.all().filter { ok(it.sid) }.maxByOrNull { it.lastTs }?.sid.orEmpty()
     }
 
@@ -1844,7 +1850,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildSheet() {
         sheetList.removeAllViews()
-        val pickedNow = BridgeService.instance?.pickedNames().orEmpty()
+        val pickedNow = BridgeService.instance?.pickedNames() ?: Cfg.pickedSids.split(",").map { it.trim() }
+            .filter { it.isNotEmpty() }.joinToString(", ") { s ->
+                SessionBook.all().firstOrNull { it.sid == s }?.proj?.ifEmpty { null } ?: s.take(8)
+            }
         sheetList.addView(tv(
             if (pickedNow.isEmpty()) tr("каналы · слышу все", "channels · hearing all") else tr("в работе: $pickedNow", "active: $pickedNow"),
             12f, if (pickedNow.isEmpty()) cPlay else cPlay

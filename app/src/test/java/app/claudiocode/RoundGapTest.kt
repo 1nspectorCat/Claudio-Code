@@ -224,4 +224,69 @@ class RoundGapTest {
         svc.startRound()
         until("F sounds") { speaking == "F" }
     }
+
+    /** Field 31.12 15:54: an empty "send" closed the message, the radio kept recording under the closed id, the server deleted 89 s of speech. */
+    @Test fun emptyResultOfTheCurrentDictationStartsANewOne() {
+        set("uttId", "mybmkm5c"); set("rotateReq", false)
+        event(JSONObject().put("type", "utt_empty").put("utt", "mybmkm5b"))
+        assertEquals("another message's empty result leaves the current one alone", false, get<Boolean>("rotateReq"))
+        event(JSONObject().put("type", "utt_empty").put("utt", "mybmkm5cr").put("orphan", true))
+        assertEquals("an empty tail leaves the current one alone", false, get<Boolean>("rotateReq"))
+        event(JSONObject().put("type", "utt_empty").put("utt", "mybmkm5c"))
+        assertEquals("the closed id is not recorded into any more", true, get<Boolean>("rotateReq"))
+    }
+
+    private fun event(o: JSONObject) = BridgeService::class.java.getDeclaredMethod("handleEvent", String::class.java)
+        .apply { isAccessible = true }.invoke(svc, o.toString())
+
+    /** V has sounded and nothing waits behind it. */
+    private fun vHeardAlone() {
+        set("answeredCurrent", true)
+        queue("V"); call("kickPlayback")
+        until("V sounds") { speaking == "V" }
+        toTheEnd()
+    }
+
+    private fun mComes() {
+        queue("M"); call("kickPlayback")
+        until("M decided") { get<String?>("boundarySid") == "M" || "/audio/M.ogg" in fetched }
+    }
+
+    @Test fun cancelBeforeTheNextChannelComesIsNotAskedForTwice() {
+        vHeardAlone()
+        val now = System.currentTimeMillis()
+        set("listenStartedAt", now)
+        event(JSONObject().put("type", "utt_cmd").put("utt", now.toString(36)).put("session", "V").put("cmd", JSONObject().put("cmd", "sleep")))
+        idle(2)
+        mComes()
+        assertEquals("V was dismissed once, M must play", null, get<String?>("boundarySid"))
+        assertTrue("/audio/M.ogg" in fetched)
+    }
+
+    /** A silent hands-free recording keeps its id through a reply: the id is older than the reply, the words are not. */
+    @Test fun cancelUnderAnIdOpenedBeforeTheReplyStillCounts() {
+        vHeardAlone()
+        val id = (get<Long>("speakerStartTs") - 1000).toString(36)
+        set("uttId", id); set("listenStartedAt", System.currentTimeMillis())
+        event(JSONObject().put("type", "utt_cmd").put("utt", id).put("session", "V").put("cmd", JSONObject().put("cmd", "sleep")))
+        idle(2)
+        mComes()
+        assertEquals("V was dismissed once, M must play", null, get<String?>("boundarySid"))
+    }
+
+    @Test fun lateCancelOfAnOlderDictationDoesNotDismissTheChannelHeardAfterIt() {
+        vHeardAlone()
+        val before = get<Long>("speakerStartTs") - 1000   // he spoke before V sounded, the mic has risen again since
+        set("listenStartedAt", System.currentTimeMillis())
+        event(JSONObject().put("type", "utt_cmd").put("utt", before.toString(36)).put("session", "V").put("cmd", JSONObject().put("cmd", "sleep")))
+        idle(2)
+        mComes()
+        assertEquals("M", get<String?>("boundarySid"))
+    }
+
+    @Test fun withoutCancelTheNextChannelStillWaitsForTheReply() {
+        vHeardAlone()
+        mComes()
+        assertEquals("M", get<String?>("boundarySid"))
+    }
 }
